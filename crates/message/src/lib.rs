@@ -1,5 +1,5 @@
 pub mod address;
-pub mod delivery_grace;
+pub mod deferred_spool;
 #[cfg(feature = "impl")]
 pub mod dkim;
 pub mod message;

@@ -1580,11 +1580,7 @@ impl QueueDispatcher for HttpInjectionGeneratorDispatcher {
                 recipient_list: None,
             })
             .await;
-            if was_ok {
-                SpoolManager::remove_delivered_message(&msg).await?;
-            } else {
-                SpoolManager::remove_failed_message(&msg).await?;
-            }
+            SpoolManager::remove_message(&msg).await?;
         }
         if was_ok {
             dispatcher.metrics.inc_delivered();

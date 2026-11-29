@@ -70,7 +70,7 @@ pub async fn queue_meta_maintainer() -> anyhow::Result<()> {
             if let Some(queue) = QueueManager::get_opt(&name) {
                 tracing::trace!("queue_meta_maintainer: draining {name}");
                 for msg in queue.drain_timeq() {
-                    Queue::save_if_needed_and_log(&msg, None).await;
+                    Queue::save_for_shutdown(&msg, &activity).await;
                 }
 
                 if queue.is_empty() && ReadyQueueManager::number_of_queues() == 0 {
@@ -121,7 +121,7 @@ pub async fn maintain_named_queue(q: &QueueHandle) -> anyhow::Result<()> {
 
             if q.activity.is_shutting_down() {
                 for msg in q.drain_timeq() {
-                    Queue::save_if_needed_and_log(&msg, None).await;
+                    Queue::save_for_shutdown(&msg, &q.activity).await;
                     drop(msg);
                 }
 

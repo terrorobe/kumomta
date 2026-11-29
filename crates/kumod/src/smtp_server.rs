@@ -30,7 +30,6 @@ use kumo_server_runtime::{accept_error_pause, spawn, Runtime};
 use lruttl::declare_cache;
 use mailparsing::ConformanceDisposition;
 use memchr::memmem::Finder;
-use message::delivery_grace::GraceOutcome;
 use message::Message;
 use mlua::prelude::LuaUserData;
 use mlua::{FromLuaMulti, IntoLuaMulti, LuaSerdeExt, UserData, UserDataMethods};
@@ -417,7 +416,7 @@ pub struct ConcreteEsmtpListenerParams {
     pub tls_mode: TlsMode,
 
     pub deferred_spool: bool,
-    pub delivery_grace_period: Option<Duration>,
+    pub max_unspooled_age: Option<Duration>,
     pub deferred_queue: bool,
     pub allow_xclient: bool,
     pub require_proxy_protocol: bool,
@@ -442,7 +441,7 @@ pub struct ConcreteEsmtpListenerParams {
 
 impl ConcreteEsmtpListenerParams {
     fn validate_spooling(&self) -> anyhow::Result<()> {
-        validate_spooling(self.deferred_spool, self.delivery_grace_period)
+        validate_spooling(self.deferred_spool, self.max_unspooled_age)
     }
 
     pub async fn build_tls_acceptor(&self) -> anyhow::Result<TlsAcceptor> {
@@ -505,8 +504,8 @@ impl ConcreteEsmtpListenerParams {
         if let Some(deferred_spool) = base.deferred_spool {
             self.deferred_spool = deferred_spool;
         }
-        if let Some(grace) = base.delivery_grace_period {
-            self.delivery_grace_period = Some(grace);
+        if let Some(age) = base.max_unspooled_age {
+            self.max_unspooled_age = Some(age);
         }
         if let Some(deferred_queue) = base.deferred_queue {
             self.deferred_queue = deferred_queue;
@@ -601,7 +600,7 @@ impl Default for ConcreteEsmtpListenerParams {
             tls_required_client_ca: None,
             tls_mode: TlsMode::default(),
             deferred_spool: false,
-            delivery_grace_period: None,
+            max_unspooled_age: None,
             deferred_queue: false,
             trace_headers: TraceHeaders::default(),
             client_timeout: Duration::from_secs(60),
@@ -656,7 +655,7 @@ pub struct GenericEsmtpListenerParams {
     pub deferred_spool: Option<bool>,
 
     #[serde(default, with = "duration_serde")]
-    pub delivery_grace_period: Option<Duration>,
+    pub max_unspooled_age: Option<Duration>,
 
     #[serde(default)]
     pub deferred_queue: Option<bool>,
@@ -703,22 +702,22 @@ pub struct GenericEsmtpListenerParams {
     require_proxy_protocol: Option<bool>,
 }
 
-fn validate_spooling(deferred: bool, grace: Option<Duration>) -> anyhow::Result<()> {
+fn validate_spooling(deferred: bool, age: Option<Duration>) -> anyhow::Result<()> {
     anyhow::ensure!(
-        !deferred || grace.is_none(),
-        "delivery_grace_period conflicts with deferred_spool=true"
+        deferred || age.is_none(),
+        "max_unspooled_age requires deferred_spool=true"
     );
     Ok(())
 }
 
 impl GenericEsmtpListenerParams {
-    fn validate_spooling(&self, deferred: bool, grace: Option<Duration>) -> anyhow::Result<()> {
+    fn validate_spooling(&self, deferred: bool, age: Option<Duration>) -> anyhow::Result<()> {
         let deferred = self.deferred_spool.unwrap_or(deferred);
-        let grace = self.delivery_grace_period.or(grace);
-        validate_spooling(deferred, grace)?;
+        let age = self.max_unspooled_age.or(age);
+        validate_spooling(deferred, age)?;
         for map in [&self.peer, &self.via].into_iter().flatten() {
             for (_, params) in map.iter() {
-                params.validate_spooling(deferred, grace)?;
+                params.validate_spooling(deferred, age)?;
             }
         }
         Ok(())
@@ -2996,11 +2995,15 @@ impl SmtpServerSession {
         let deadline = start + self.params.data_processing_timeout;
         // All recipients share the end-of-DATA intake instant. Slow reception
         // policy and ready-queue wait consume the same budget as delivery.
-        let grace_deadline = self
+        let age_deadline = self
             .params
-            .delivery_grace_period
-            .filter(|period| !period.is_zero())
-            .map(|period| start + period.min(self.params.data_processing_timeout));
+            .max_unspooled_age
+            .map(|age| {
+                start
+                    .checked_add(age)
+                    .context("max_unspooled_age is too large")
+            })
+            .transpose()?;
 
         self.reception_count.inc();
         self.global_reception_count.inc();
@@ -3228,6 +3231,10 @@ impl SmtpServerSession {
                 body,
             )?;
 
+            if age_deadline.is_some() {
+                message.enable_age_limited_spooling();
+            }
+
             if self.params.deferred_queue {
                 message.set_meta("queue", DEFERRED_QUEUE_NAME).await?;
             } else {
@@ -3382,11 +3389,7 @@ impl SmtpServerSession {
                 when: Utc::now(),
             });
 
-            if relay_this_one
-                && queue_name != "null"
-                && !self.params.deferred_spool
-                && grace_deadline.is_none()
-            {
+            if relay_this_one && queue_name != "null" && !self.params.deferred_spool {
                 match message.save(Some(deadline)).await {
                     Err(err) => {
                         // Assume that any other saves that we try right now
@@ -3500,22 +3503,8 @@ impl SmtpServerSession {
         let mut failed = vec![];
         let mut expired_count = 0;
 
-        let mut pending = Vec::new();
         for (queue_name, msg) in messages {
             let id = *msg.id();
-            if let Some(grace_deadline) = grace_deadline {
-                // Keep admission alive if the SMTP waiter is cancelled. Each
-                // message has its own timer; one slow sibling cannot delay it.
-                let activity = activity.clone();
-                match spawn("delivery grace", async move {
-                    let _activity = activity;
-                    insert_with_delivery_grace(queue_name, msg, grace_deadline, deadline).await
-                }) {
-                    Ok(task) => pending.push((id, task)),
-                    Err(err) => failed.push(format!("{id}: {err:#}")),
-                }
-                continue;
-            }
             if let Err(err) = QueueManager::insert_or_unwind(
                 &queue_name,
                 msg.clone(),
@@ -3540,15 +3529,8 @@ impl SmtpServerSession {
                 if err.root_cause().is::<tokio::time::error::Elapsed>() {
                     expired_count += 1;
                 }
-            }
-        }
-
-        // Drain every submitted job before responding, even if a sibling failed.
-        for (id, task) in pending {
-            match task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => failed.push(format!("{id}: {err:#}")),
-                Err(err) => failed.push(format!("{id}: {err:#}")),
+            } else if let Some(deadline) = age_deadline {
+                SpoolManager::arm_deferred_save(&msg, deadline, activity);
             }
         }
 
@@ -3556,15 +3538,6 @@ impl SmtpServerSession {
             self.write_response(
                 550,
                 "5.7.1 relaying not permitted",
-                Some("DATA".into()),
-                RejectDisconnect::If421,
-            )
-            .await?;
-        } else if self.params.delivery_grace_period.is_some() && !failed.is_empty() {
-            tracing::error!("delivery grace admission failed: {}", failed.join(", "));
-            self.write_response(
-                451,
-                "4.3.0 could not deliver or spool all messages",
                 Some("DATA".into()),
                 RejectDisconnect::If421,
             )
@@ -3605,64 +3578,6 @@ impl SmtpServerSession {
 
         Ok(())
     }
-}
-
-async fn insert_with_delivery_grace(
-    queue: String,
-    msg: Message,
-    grace_deadline: Instant,
-    deadline: Instant,
-) -> anyhow::Result<()> {
-    let outcome = if Instant::now() < grace_deadline
-        && kumo_server_memory::memory_status() == kumo_server_memory::MemoryStatus::Ok
-    {
-        msg.begin_delivery_grace(deadline)
-    } else {
-        None
-    };
-    let Some(mut outcome) = outcome else {
-        // No grace remains, memory is tight, or policy already saved the message.
-        if let Err(err) = msg.save(Some(deadline)).await {
-            SpoolManager::remove_failed_message(&msg).await?;
-            return Err(err);
-        }
-        return QueueManager::insert_or_unwind(&queue, msg, false, Some(deadline)).await;
-    };
-
-    let fallback = async {
-        let mut shutdown = ShutdownSubcription::get();
-        let pressure = async {
-            let mut memory = kumo_server_memory::subscribe_to_memory_status_changes_async().await;
-            while kumo_server_memory::memory_status() == kumo_server_memory::MemoryStatus::Ok {
-                if memory.changed().await.is_err() {
-                    break;
-                }
-            }
-        };
-        tokio::select! {
-            _ = tokio::time::sleep_until(grace_deadline.into()) => {},
-            _ = pressure => {},
-            _ = shutdown.shutting_down() => {},
-        }
-        msg.promote_delivery_grace(Some(deadline)).await
-    };
-    let admit = async {
-        tokio::select! {
-            result = outcome.wait_for(|state| *state != GraceOutcome::Pending) => {
-                match &*result? {
-                    GraceOutcome::Spooled | GraceOutcome::Delivered => Ok(()),
-                    GraceOutcome::Failed(err) => Err(anyhow!("{err}")),
-                    GraceOutcome::Pending => unreachable!(),
-                }
-            }
-            result = fallback => result,
-        }
-    };
-    let (inserted, accepted) = tokio::join!(
-        QueueManager::insert_or_unwind(&queue, msg.clone(), true, Some(deadline)),
-        admit
-    );
-    inserted.and(accepted)
 }
 
 #[derive(Clone)]
@@ -3965,7 +3880,7 @@ impl QueueDispatcher for DeferredSmtpInjectionDispatcher {
             dispatcher.metrics.inc_delivered();
         } else if code >= 500 {
             // Policy decided to permanently fail it
-            SpoolManager::remove_failed_message(&msg).await?;
+            SpoolManager::remove_message(&msg).await?;
             let _ = dispatcher.msgs.pop();
             dispatcher.metrics.inc_fail();
         } else {
@@ -3995,17 +3910,17 @@ mod test {
     use super::*;
 
     #[test]
-    fn delivery_grace_conflicts_with_inherited_deferred_spool() {
+    fn max_unspooled_age_requires_effective_deferred_spool() {
         let params: EsmtpListenerParams = serde_json::from_value(json!({
-            "deferred_spool": true,
-            "peer": { "127.0.0.1": { "delivery_grace_period": "0s" } }
+            "deferred_spool": false,
+            "peer": { "127.0.0.1": { "max_unspooled_age": "0s" } }
         }))
         .unwrap();
         assert!(params.validate_spooling().is_err());
 
         let params: EsmtpListenerParams = serde_json::from_value(json!({
-            "deferred_spool": true,
-            "via": { "127.0.0.1": { "deferred_spool": false, "delivery_grace_period": "5s" } }
+            "deferred_spool": false,
+            "via": { "127.0.0.1": { "deferred_spool": true, "max_unspooled_age": "5s" } }
         }))
         .unwrap();
         params.validate_spooling().unwrap();

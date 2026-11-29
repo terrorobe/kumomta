@@ -9,7 +9,6 @@ use kumo_server_common::disk_space::{MinFree, MonitoredPath};
 use kumo_server_lifecycle::{Activity, LifeCycle, ShutdownSubcription, ShuttingDownError};
 use kumo_server_memory::subscribe_to_memory_status_changes_async;
 use kumo_server_runtime::spawn;
-use message::delivery_grace::TerminalDisposition;
 use message::Message;
 use mlua::{Lua, Value};
 use rfc5321::{EnhancedStatusCode, Response};
@@ -25,6 +24,13 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
+
+kumo_prometheus::declare_metric! {
+/// Number of failed background save attempts for age-limited deferred messages.
+///
+/// {{since('dev')}}
+static DEFERRED_SPOOL_SAVE_FAILURES: IntCounter("deferred_spool_save_failures_total");
+}
 
 static MANAGER: LazyLock<SpoolManager> = LazyLock::new(SpoolManager::new);
 static SPOOLIN_THREADS: AtomicUsize = AtomicUsize::new(0);
@@ -439,19 +445,111 @@ impl SpoolManager {
         data.unhealthy_reason().or_else(|| meta.unhealthy_reason())
     }
 
-    pub async fn remove_delivered_message(msg: &Message) -> anyhow::Result<()> {
-        Self::finish_message(msg, TerminalDisposition::Delivered).await
+    /// An idle deadline must not keep an already delivered message resident.
+    pub fn arm_deferred_save(msg: &Message, age_deadline: Instant, activity: &Activity) {
+        let Some(mut terminal) = msg.deferred_spool_terminal() else {
+            return;
+        };
+        let weak = msg.weak();
+        let activity = activity.clone();
+        tokio::spawn(async move {
+            let pressure = async {
+                let mut memory = subscribe_to_memory_status_changes_async().await;
+                while kumo_server_memory::memory_status() == kumo_server_memory::MemoryStatus::Ok {
+                    if memory.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
+            let mut shutdown = ShutdownSubcription::get();
+            tokio::select! {
+                _ = terminal.wait_for(|done| *done) => return,
+                _ = pressure => {},
+                _ = shutdown.shutting_down() => {},
+                _ = tokio::time::sleep_until(age_deadline.into()) => {},
+            }
+            if let Some(msg) = weak.upgrade() {
+                Self::request_deferred_save(&msg, &activity);
+            }
+        });
     }
 
-    pub async fn remove_failed_message(msg: &Message) -> anyhow::Result<()> {
-        Self::finish_message(msg, TerminalDisposition::Failed).await
+    /// Transfer responsibility for dirty data to one retrying writer. The queue
+    /// can continue dispatching, or release its own reference during shutdown.
+    pub fn request_deferred_save(msg: &Message, activity: &Activity) {
+        let Some(mut terminal) = msg.claim_deferred_save() else {
+            return;
+        };
+        let msg = msg.clone();
+        let activity = activity.clone();
+        tokio::spawn(async move {
+            let _activity = activity;
+            let mut backoff = Duration::from_secs(1);
+            while !*terminal.borrow() {
+                match msg.save(None).await {
+                    Ok(()) if msg.release_deferred_save_if_clean() => return,
+                    Ok(()) => continue, // Envelope or body changed during the write.
+                    Err(err) => {
+                        DEFERRED_SPOOL_SAVE_FAILURES.inc();
+                        tracing::error!(
+                            "deferred save of {} failed: {err:#}; retrying in {backoff:?}",
+                            msg.id()
+                        );
+                    }
+                }
+                tokio::select! {
+                    _ = terminal.wait_for(|done| *done) => return,
+                    _ = tokio::time::sleep(backoff) => {},
+                }
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+        });
     }
 
-    async fn finish_message(msg: &Message, disposition: TerminalDisposition) -> anyhow::Result<()> {
-        if msg.finish_delivery_grace(disposition).await? {
-            return Ok(());
+    /// A partial write may never have created one of the records. Remove the
+    /// recovery envelope first; do not leave a recoverable ID without a body.
+    async fn remove_deferred_records(id: SpoolId) {
+        for spool in [get_meta_spool(), get_data_spool()] {
+            let mut backoff = Duration::from_secs(1);
+            while let Err(err) = spool.remove(id).await {
+                // LocalDisk returns NotFound for the missing half of a partial save.
+                if err
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    break;
+                }
+                tracing::error!("removing {id}: {err:#}; retrying in {backoff:?}");
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
         }
-        Self::remove_from_spool(*msg.id()).await
+    }
+
+    pub async fn remove_message(msg: &Message) -> anyhow::Result<()> {
+        use message::deferred_spool::SpoolRemoval;
+        let id = *msg.id();
+        match msg.spool_removal() {
+            SpoolRemoval::Ordinary => Self::remove_from_spool(id).await?,
+            SpoolRemoval::Skip => {}
+            SpoolRemoval::AfterWrites(barrier) => {
+                // Teardown owns the ID and the IO barrier, not the body. The
+                // queue need not wait for a blocked write or a cleanup retry.
+                let activity = Activity::get_opt(format!("deferred spool cleanup {id}"));
+                let shutting_down = activity.is_none();
+                let cleanup = tokio::spawn(async move {
+                    let _activity = activity;
+                    if barrier.touched().await {
+                        Self::remove_deferred_records(id).await;
+                    }
+                });
+                if shutting_down {
+                    // No new shutdown guards are available; use the caller's.
+                    cleanup.await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     pub async fn remove_from_spool(id: SpoolId) -> anyhow::Result<()> {

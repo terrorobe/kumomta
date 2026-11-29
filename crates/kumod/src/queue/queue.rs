@@ -731,7 +731,7 @@ impl Queue {
                 QMAINT_RUNTIME.spawn("bounce_all remove_from_spool".to_string(), async move {
                     for msg in msgs {
                         bounce.log(msg.clone(), Some(&name)).await;
-                        SpoolManager::remove_failed_message(&msg).await.ok();
+                        SpoolManager::remove_message(&msg).await.ok();
                     }
                 });
             if let Err(err) = result {
@@ -831,7 +831,7 @@ impl Queue {
             recipient_list: None,
         })
         .await;
-        SpoolManager::remove_failed_message(msg).await?;
+        SpoolManager::remove_message(msg).await?;
         Ok(true)
     }
 
@@ -845,6 +845,7 @@ impl Queue {
         delay: Option<chrono::Duration>,
         context: InsertContext,
     ) -> anyhow::Result<()> {
+        SpoolManager::request_deferred_save(&msg, &self.activity);
         if increment_attempts == IncrementAttempts::Yes {
             self.increment_attempts_and_update_delay_without_expiry(&msg)
                 .await?;
@@ -883,9 +884,6 @@ impl Queue {
                 } else {
                     tracing::trace!("insert_delayed, locking timeq {}", msg.id());
 
-                    // Do not publish a grace message to a long-lived timer if
-                    // we cannot take responsibility for it.
-                    msg.promote_delivery_grace(None).await?;
                     match self.timeq_insert(msg.clone()) {
                         Ok(_) => {
                             if let Err(err) = self.did_insert_delayed(msg.clone(), context).await {
@@ -921,58 +919,36 @@ impl Queue {
         }
     }
 
-    #[instrument(skip(msg))]
-    pub async fn save_if_needed(
+    #[instrument(skip(msg, activity))]
+    pub(crate) async fn save_if_needed(
         msg: &Message,
-        queue_config: Option<&ConfigHandle<QueueConfig>>,
-    ) -> anyhow::Result<()> {
-        tracing::trace!("save_if_needed {}", msg.id());
+        policy: MemoryReductionPolicy,
+        activity: &Activity,
+    ) -> anyhow::Result<bool> {
         if msg.needs_save() {
+            if msg.has_age_limited_spooling() {
+                // The queue already owns the message. Do not hold SMTP admission
+                // open while saving it. Evict only the body asynchronously; a
+                // dispatcher may start using the envelope at any time.
+                if policy != MemoryReductionPolicy::NoShrink {
+                    msg.release_body_after_deferred_save();
+                }
+                SpoolManager::request_deferred_save(msg, activity);
+                return Ok(false); // No synchronous shrink to report.
+            }
             msg.save(None).await?;
         }
-
-        match queue_config {
-            None => {
-                // By convention, we are shutting down and all we needed to do
-                // was the save
-            }
-            Some(queue_config) => {
-                let config = queue_config.borrow();
-                if config.shrink_policy.is_empty() {
-                    msg.shrink()?;
-                } else {
-                    let interval = msg.delay();
-
-                    let mut policy = MemoryReductionPolicy::ShrinkDataAndMeta;
-
-                    for entry in config.shrink_policy.iter() {
-                        if interval >= entry.interval {
-                            policy = entry.policy;
-                        }
-                    }
-
-                    match policy {
-                        MemoryReductionPolicy::ShrinkDataAndMeta => {
-                            msg.shrink()?;
-                        }
-                        MemoryReductionPolicy::ShrinkData => {
-                            msg.shrink_data()?;
-                        }
-                        MemoryReductionPolicy::NoShrink => {}
-                    }
-                }
-            }
+        match policy {
+            MemoryReductionPolicy::ShrinkDataAndMeta => msg.shrink(),
+            MemoryReductionPolicy::ShrinkData => msg.shrink_data(),
+            MemoryReductionPolicy::NoShrink => Ok(false),
         }
-        Ok(())
     }
 
-    pub async fn save_if_needed_and_log(
-        msg: &Message,
-        queue_config: Option<&ConfigHandle<QueueConfig>>,
-    ) {
-        if let Err(err) = Self::save_if_needed(msg, queue_config).await {
-            let id = msg.id();
-            tracing::error!("error saving {id}: {err:#}");
+    pub async fn save_for_shutdown(msg: &Message, activity: &Activity) {
+        if let Err(err) = Self::save_if_needed(msg, MemoryReductionPolicy::NoShrink, activity).await
+        {
+            tracing::error!("error saving {}: {err:#}", msg.id());
         }
     }
 
@@ -1025,7 +1001,15 @@ impl Queue {
             .await;
         }
 
-        Self::save_if_needed(&msg, Some(&self.queue_config)).await
+        let interval = msg.delay();
+        let mut policy = MemoryReductionPolicy::ShrinkDataAndMeta;
+        for entry in self.queue_config.borrow().shrink_policy.iter() {
+            if interval >= entry.interval {
+                policy = entry.policy;
+            }
+        }
+        Self::save_if_needed(&msg, policy, &self.activity).await?;
+        Ok(())
     }
 
     async fn check_message_rate_throttle(&self) -> anyhow::Result<Option<ThrottleResult>> {
@@ -1057,9 +1041,6 @@ impl Queue {
         mut context: InsertContext,
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
-        if msg.grace_failed() {
-            return Ok(());
-        }
         // Spool-health check goes before any other admin action.  A
         // bounce or suspend cleanup would call into the spool's
         // remove path that we cannot satisfy while unhealthy, so we
@@ -1076,7 +1057,7 @@ impl Queue {
             AdminBounceEntry::cached_get_for_queue_name(&self.name, &self.active_bounce)
         {
             b.log(msg.clone(), Some(&self.name)).await;
-            SpoolManager::remove_failed_message(&msg).await.ok();
+            SpoolManager::remove_message(&msg).await.ok();
             return Ok(());
         }
 
@@ -1256,14 +1237,6 @@ impl Queue {
     ) -> anyhow::Result<()> {
         tracing::trace!("insert_ready {}", msg.id());
 
-        // Deferred injection and the HTTP generator transfer responsibility to
-        // policy rather than completing an external handoff. Persist first.
-        if matches!(
-            self.queue_config.borrow().protocol,
-            DeliveryProto::HttpInjectionGenerator | DeliveryProto::DeferredSmtpInjection
-        ) {
-            msg.promote_delivery_grace(deadline).await?;
-        }
         match &self.queue_config.borrow().protocol {
             DeliveryProto::Smtp { .. }
             | DeliveryProto::Lua { .. }
@@ -1452,7 +1425,7 @@ impl Queue {
                 // into the "null" queue, and there will be an AdminRebind
                 // log entry recording that
                 spawn("remove from spool", async move {
-                    SpoolManager::remove_failed_message(&msg).await
+                    SpoolManager::remove_message(&msg).await
                 })?;
                 Ok(())
             }
@@ -1611,7 +1584,7 @@ impl Queue {
                     // message has reached its final disposition and
                     // must now be removed
                     spawn("remove from spool", async move {
-                        SpoolManager::remove_delivered_message(&msg).await
+                        SpoolManager::remove_message(&msg).await
                     })?;
                     Ok(())
                 }
@@ -1631,17 +1604,14 @@ impl Queue {
         *self.last_change.lock() = Instant::now();
 
         tracing::trace!("insert msg {}", msg.id());
-        if msg.grace_failed() {
-            return Ok(());
-        }
         if let Some(b) = AdminBounceEntry::get_for_queue_name(&self.name) {
             b.log(msg.clone(), Some(&self.name)).await;
-            SpoolManager::remove_failed_message(&msg).await?;
+            SpoolManager::remove_message(&msg).await?;
             return Ok(());
         }
 
         if self.activity.is_shutting_down() {
-            Self::save_if_needed_and_log(&msg, None).await;
+            Self::save_for_shutdown(&msg, &self.activity).await;
             drop(msg);
             return Ok(());
         }

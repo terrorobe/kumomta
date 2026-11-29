@@ -1128,6 +1128,32 @@ impl ReadyQueue {
         &self.path_config
     }
 
+    async fn reduce_memory_before_insert(&self, msg: &Message) {
+        let action = match memory_status() {
+            MemoryStatus::LowMemory => self.path_config.borrow().low_memory_reduction_policy,
+            MemoryStatus::NoMemory => self.path_config.borrow().no_memory_reduction_policy,
+            MemoryStatus::Ok => MemoryReductionPolicy::NoShrink,
+        };
+        if action != MemoryReductionPolicy::NoShrink {
+            self.shrink_for_pressure(msg, action).await.ok();
+        }
+    }
+
+    async fn shrink_for_pressure(
+        &self,
+        msg: &Message,
+        action: MemoryReductionPolicy,
+    ) -> anyhow::Result<bool> {
+        if msg.has_age_limited_spooling() {
+            return Queue::save_if_needed(msg, action, &self.activity).await;
+        }
+        match action {
+            MemoryReductionPolicy::NoShrink => Ok(false),
+            MemoryReductionPolicy::ShrinkDataAndMeta => msg.save_and_shrink().await,
+            MemoryReductionPolicy::ShrinkData => msg.save_and_shrink_data().await,
+        }
+    }
+
     pub async fn redeem_reservation(
         &self,
         msg: Message,
@@ -1135,40 +1161,14 @@ impl ReadyQueue {
         scheduled_queue: &Arc<Queue>,
     ) {
         self.note_scheduled_queue(scheduled_queue);
-        let action = match memory_status() {
-            MemoryStatus::LowMemory => self.path_config.borrow().low_memory_reduction_policy,
-            MemoryStatus::NoMemory => self.path_config.borrow().no_memory_reduction_policy,
-            MemoryStatus::Ok => MemoryReductionPolicy::NoShrink,
-        };
-        match action {
-            MemoryReductionPolicy::NoShrink => {}
-            MemoryReductionPolicy::ShrinkDataAndMeta => {
-                msg.save_and_shrink().await.ok();
-            }
-            MemoryReductionPolicy::ShrinkData => {
-                msg.save_and_shrink_data().await.ok();
-            }
-        }
+        self.reduce_memory_before_insert(&msg).await;
         reservation.redeem(msg);
         self.wakeup_dispatcher_or_maintainer();
     }
 
     pub async fn insert(&self, msg: Message) -> Result<(), Message> {
         let _timer = INSERT_LATENCY.start_timer();
-        let action = match memory_status() {
-            MemoryStatus::LowMemory => self.path_config.borrow().low_memory_reduction_policy,
-            MemoryStatus::NoMemory => self.path_config.borrow().no_memory_reduction_policy,
-            MemoryStatus::Ok => MemoryReductionPolicy::NoShrink,
-        };
-        match action {
-            MemoryReductionPolicy::NoShrink => {}
-            MemoryReductionPolicy::ShrinkDataAndMeta => {
-                msg.save_and_shrink().await.ok();
-            }
-            MemoryReductionPolicy::ShrinkData => {
-                msg.save_and_shrink_data().await.ok();
-            }
-        }
+        self.reduce_memory_before_insert(&msg).await;
         match self.ready.push(msg) {
             Ok(()) => {
                 self.wakeup_dispatcher_or_maintainer();
@@ -1226,7 +1226,10 @@ impl ReadyQueue {
 
         for msg in self.ready.take_list() {
             seen += 1;
-            if let Ok(true) = msg.save_and_shrink().await {
+            if let Ok(true) = self
+                .shrink_for_pressure(&msg, MemoryReductionPolicy::ShrinkDataAndMeta)
+                .await
+            {
                 count += 1;
             }
             if let Err(msg) = self.ready.push(msg) {
@@ -1365,12 +1368,12 @@ impl ReadyQueue {
                 let activity = self.activity.clone();
                 spawn(format!("saving messages for {}", self.name), async move {
                     for msg in msgs {
-                        Queue::save_if_needed_and_log(&msg, None).await;
+                        Queue::save_for_shutdown(&msg, &activity).await;
                         drop(msg);
                     }
                     drop(activity);
                 })
-                .expect("failed to spawn save_if_needed_and_log");
+                .expect("failed to spawn shutdown save");
             }
 
             return;
@@ -1819,7 +1822,7 @@ impl Drop for Dispatcher {
 
             for msg in msgs {
                 if activity.is_shutting_down() {
-                    Queue::save_if_needed_and_log(&msg, None).await;
+                    Queue::save_for_shutdown(&msg, &activity).await;
                 } else {
                     if watchdog {
                         log_disposition(LogDisposition {
@@ -2070,12 +2073,7 @@ impl Dispatcher {
             match result {
                 Err(err) => {
                     for msg in &dispatcher.msgs {
-                        if let Err(save_err) = msg.promote_delivery_grace(None).await {
-                            tracing::error!(
-                                "promoting {} after connection failure: {save_err:#}",
-                                msg.id()
-                            );
-                        }
+                        SpoolManager::request_deferred_save(msg, &dispatcher.activity);
                     }
                     connection_failure_classifications.push(ConnectionFailureKind::classify(&err));
                     connection_failures.push(format!("{err:#}"));
@@ -2336,10 +2334,6 @@ impl Dispatcher {
             self.name
         ))?;
 
-        self.msgs.retain(|msg| !msg.grace_failed());
-        if self.msgs.is_empty() {
-            return Ok(());
-        }
         self.delivered_this_connection += self.msgs.len();
 
         if let Err(err) = queue_dispatcher
@@ -2503,7 +2497,7 @@ impl Dispatcher {
                     tracing::error!("error requeuing for bulk {} operation: {err:#}", self.name);
                 }
             } else if response.is_permanent() {
-                SpoolManager::remove_failed_message(&msg).await.ok();
+                SpoolManager::remove_message(&msg).await.ok();
             }
         }
     }
@@ -2559,16 +2553,13 @@ impl Dispatcher {
         }
         while self.msgs.len() < queue_dispatcher.max_batch_size() {
             if let Some(msg) = self.ready.pop() {
-                if msg.grace_failed() {
-                    continue;
-                }
                 if let Ok(queue_name) = msg.get_queue_name().await {
                     if let Some(entry) = AdminBounceEntry::cached_get_for_queue_name(
                         &queue_name,
                         &self.active_bounce,
                     ) {
                         entry.log(msg.clone(), Some(&queue_name)).await;
-                        SpoolManager::remove_failed_message(&msg).await.ok();
+                        SpoolManager::remove_message(&msg).await.ok();
                         continue;
                     }
                     if let Some(suspend) = AdminSuspendEntry::get_for_queue_name(&queue_name) {
@@ -2664,7 +2655,7 @@ impl Dispatcher {
     ) -> anyhow::Result<bool> {
         if self.activity.is_shutting_down() {
             for msg in self.msgs.drain(..) {
-                Queue::save_if_needed_and_log(&msg, None).await;
+                Queue::save_for_shutdown(&msg, &self.activity).await;
             }
             return Ok(false);
         }

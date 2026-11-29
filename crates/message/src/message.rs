@@ -1,5 +1,5 @@
 use crate::address::HeaderAddressList;
-use crate::delivery_grace::{DeliveryGrace, GraceOutcome, TerminalDisposition};
+use crate::deferred_spool::{DeferredSpool, SpoolRemoval};
 #[cfg(feature = "impl")]
 use crate::dkim::Signer;
 #[cfg(feature = "impl")]
@@ -52,8 +52,9 @@ bitflags::bitflags! {
         const SCHEDULED = 4;
         /// true if high durability writes should always be used
         const FORCE_SYNC = 8;
-        /// An explicit policy save (even a partial one) precludes the no-spool fast path.
-        const SAVE_STARTED = 16;
+        /// One background writer owns retries until clean or terminal.
+        const PROMOTING = 16;
+        const RELEASE_BODY_AFTER_SAVE = 32;
     }
 }
 
@@ -244,7 +245,7 @@ impl ResidentData {
 
 #[derive(Debug)]
 struct MessageInner {
-    grace: Option<Arc<DeliveryGrace>>,
+    deferred_spool: Option<Arc<DeferredSpool>>,
     metadata: Option<ResidentMeta>,
     data: Option<ResidentData>,
     flags: MessageFlags,
@@ -256,8 +257,8 @@ struct MessageInner {
 impl MessageInner {
     fn mark_dirty(&mut self, flag: MessageFlags) {
         self.flags.insert(flag);
-        if let Some(grace) = &self.grace {
-            grace.mark_dirty();
+        if let Some(state) = &self.deferred_spool {
+            state.mark_dirty();
         }
     }
 
@@ -478,7 +479,7 @@ impl Message {
             msg_and_id: Arc::new(MessageWithId {
                 id,
                 inner: Mutex::new(MessageInner {
-                    grace: None,
+                    deferred_spool: None,
                     metadata: Some(ResidentMeta::new(Box::new(MetaData {
                         sender,
                         recipient,
@@ -521,7 +522,7 @@ impl Message {
                     metadata: Some(ResidentMeta::new(Box::new(metadata))),
                     data: None,
                     flags,
-                    grace: None,
+                    deferred_spool: None,
                     num_attempts: 0,
                     due: None,
                     _live: MessageGuard::new(),
@@ -545,7 +546,7 @@ impl Message {
                     metadata: Some(ResidentMeta::new(Box::new(metadata))),
                     data: ResidentData::maybe(data),
                     flags: flags | MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
-                    grace: None,
+                    deferred_spool: None,
                     num_attempts: 0,
                     due: None,
                     _live: MessageGuard::new(),
@@ -718,8 +719,8 @@ impl Message {
     pub fn set_force_sync(&self, force: bool) {
         let mut inner = self.msg_and_id.inner.lock();
         if force && !inner.flags.contains(MessageFlags::FORCE_SYNC) {
-            if let Some(grace) = &inner.grace {
-                grace.mark_dirty();
+            if let Some(state) = &inner.deferred_spool {
+                state.mark_dirty();
             }
         }
         inner.flags.set(MessageFlags::FORCE_SYNC, force);
@@ -731,95 +732,89 @@ impl Message {
             || inner.flags.contains(MessageFlags::DATA_DIRTY)
     }
 
-    /// Enroll an unsaved ingress message. Once any writer has started we cannot
-    /// assume a terminal handoff is free of spool records to remove.
-    pub fn begin_delivery_grace(
-        &self,
-        deadline: Instant,
-    ) -> Option<tokio::sync::watch::Receiver<GraceOutcome>> {
+    /// Must be set on the new dirty message before exposing it to reception policy:
+    /// even a partial explicit policy save requires terminal cleanup.
+    pub fn enable_age_limited_spooling(&self) {
+        self.msg_and_id.inner.lock().deferred_spool = Some(Arc::default());
+    }
+
+    pub fn has_age_limited_spooling(&self) -> bool {
+        self.msg_and_id.inner.lock().deferred_spool.is_some()
+    }
+
+    pub fn deferred_spool_terminal(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.msg_and_id
+            .inner
+            .lock()
+            .deferred_spool
+            .as_ref()
+            .map(|s| s.terminal.subscribe())
+    }
+
+    /// Elect at most one retry owner. Re-check dirtiness under the same lock when
+    /// releasing ownership so a concurrent envelope update cannot lose its request.
+    pub fn claim_deferred_save(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
         let mut inner = self.msg_and_id.inner.lock();
-        if inner.flags.contains(MessageFlags::SAVE_STARTED)
+        let state = inner.deferred_spool.as_ref()?;
+        if *state.terminal.borrow()
+            || inner.flags.contains(MessageFlags::PROMOTING)
             || !inner
                 .flags
-                .contains(MessageFlags::DATA_DIRTY | MessageFlags::META_DIRTY)
+                .intersects(MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY)
         {
             return None;
         }
-        let grace = inner
-            .grace
-            .get_or_insert_with(|| Arc::new(DeliveryGrace::new(deadline)));
-        Some(grace.outcome.subscribe())
+        let terminal = state.terminal.subscribe();
+        inner.flags.insert(MessageFlags::PROMOTING);
+        Some(terminal)
     }
 
-    fn delivery_grace(&self) -> Option<Arc<DeliveryGrace>> {
-        self.msg_and_id.inner.lock().grace.clone()
-    }
-
-    pub fn grace_failed(&self) -> bool {
-        self.delivery_grace()
-            .is_some_and(|g| matches!(*g.outcome.borrow(), GraceOutcome::Failed(_)))
-    }
-
-    pub async fn promote_delivery_grace(&self, deadline: Option<Instant>) -> anyhow::Result<()> {
-        if let Some(grace) = self.delivery_grace() {
-            let outcome = grace.outcome.borrow().clone();
-            match outcome {
-                GraceOutcome::Pending => self.save(deadline).await?,
-                GraceOutcome::Failed(err) => anyhow::bail!("{err}"),
-                _ => {}
-            }
+    /// Ask an asynchronous writer to release the body when the pair is clean.
+    /// A concurrent delivery may already hold its own Arc to the body.
+    pub fn release_body_after_deferred_save(&self) {
+        let mut inner = self.msg_and_id.inner.lock();
+        if inner
+            .flags
+            .intersects(MessageFlags::DATA_DIRTY | MessageFlags::META_DIRTY)
+        {
+            inner.flags.insert(MessageFlags::RELEASE_BODY_AFTER_SAVE);
+        } else {
+            inner.data.take();
         }
-        Ok(())
     }
 
-    pub async fn save_grace_recipient_list(&self) -> anyhow::Result<()> {
-        if self.delivery_grace().is_some() {
-            self.save(None).await?;
+    pub fn release_deferred_save_if_clean(&self) -> bool {
+        let mut inner = self.msg_and_id.inner.lock();
+        if inner
+            .flags
+            .intersects(MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY)
+        {
+            return false;
         }
-        Ok(())
-    }
-
-    /// Returns true if grace owned (or already completed) terminal cleanup.
-    pub async fn finish_delivery_grace(
-        &self,
-        disposition: TerminalDisposition,
-    ) -> anyhow::Result<bool> {
-        if let Some(grace) = self.delivery_grace() {
-            grace
-                .finish(disposition, Self::remove_grace_spools(*self.id()))
-                .await?;
-            return Ok(true);
+        if inner.flags.contains(MessageFlags::RELEASE_BODY_AFTER_SAVE) {
+            inner.data.take();
         }
-        Ok(false)
+        inner
+            .flags
+            .remove(MessageFlags::PROMOTING | MessageFlags::RELEASE_BODY_AFTER_SAVE);
+        true
     }
 
-    async fn remove_grace_spools(id: SpoolId) -> anyhow::Result<()> {
-        let (meta, data) = tokio::join!(get_meta_spool().remove(id), get_data_spool().remove(id));
-        meta.and(data)
+    pub fn spool_removal(&self) -> SpoolRemoval {
+        let state = self.msg_and_id.inner.lock().deferred_spool.clone();
+        state.map_or(SpoolRemoval::Ordinary, DeferredSpool::finish)
     }
 
     pub async fn save(&self, deadline: Option<Instant>) -> anyhow::Result<()> {
         let _timer = SAVE_HIST.start_timer();
-        let grace = {
-            let mut inner = self.msg_and_id.inner.lock();
-            inner.flags.insert(MessageFlags::SAVE_STARTED);
-            inner.grace.clone()
-        };
-        if let Some(grace) = grace {
-            let deadline = grace.save_deadline(deadline);
+        let state = self.msg_and_id.inner.lock().deferred_spool.clone();
+        if let Some(state) = state {
             let msg = self.clone();
-            return grace
-                .save(
-                    async move {
-                        // Policy/dispatch may have changed the envelope or body during IO.
-                        while msg.needs_save() {
-                            msg.write_spools(&**get_meta_spool(), &**get_data_spool(), deadline)
-                                .await?;
-                        }
-                        Ok(())
-                    },
-                    Self::remove_grace_spools(*self.id()),
-                )
+            return state
+                .save(async move {
+                    msg.write_spools(&**get_meta_spool(), &**get_data_spool(), deadline)
+                        .await
+                })
                 .await;
         }
         self.write_spools(&**get_meta_spool(), &**get_data_spool(), deadline)
@@ -832,14 +827,10 @@ impl Message {
         data_spool: &(dyn Spool + Send + Sync),
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
-        {
-            let mut inner = self.msg_and_id.inner.lock();
-            anyhow::ensure!(
-                inner.grace.is_none(),
-                "cannot use alternate spools during delivery grace"
-            );
-            inner.flags.insert(MessageFlags::SAVE_STARTED);
-        }
+        anyhow::ensure!(
+            self.msg_and_id.inner.lock().deferred_spool.is_none(),
+            "cannot use alternate spools for age-limited messages"
+        );
         self.write_spools(meta_spool, data_spool, deadline).await
     }
 
@@ -853,7 +844,7 @@ impl Message {
             let inner = self.msg_and_id.inner.lock();
             (
                 inner.flags.contains(MessageFlags::FORCE_SYNC),
-                inner.grace.as_ref().map(|g| g.revision()),
+                inner.deferred_spool.as_ref().map(|s| s.revision()),
             )
         };
 
@@ -892,7 +883,7 @@ impl Message {
         // spool that did not receive the data is harmless.
         {
             let mut inner = self.msg_and_id.inner.lock();
-            if revision == inner.grace.as_ref().map(|g| g.revision()) {
+            if revision == inner.deferred_spool.as_ref().map(|s| s.revision()) {
                 if matches!(data_res, Ok(true)) {
                     inner.flags.remove(MessageFlags::DATA_DIRTY);
                 }
@@ -1079,8 +1070,8 @@ impl Message {
     }
 
     async fn load_data_if_needed(&self) -> anyhow::Result<Arc<Box<[u8]>>> {
-        if self.is_data_loaded() {
-            return Ok(self.get_data_maybe_not_loaded());
+        if let Some(resident) = &self.msg_and_id.inner.lock().data {
+            return Ok(resident.value.clone());
         }
         self.load_data().await
     }

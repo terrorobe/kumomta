@@ -146,6 +146,7 @@ end)
 kumo.on('smtp_server_message_received', function(msg)
   local gate = os.getenv 'KUMOD_TEST_DATA_GATE'
   if gate then
+    assert(io.open(gate .. '.entered', 'w')):close()
     while true do
       local file = io.open(gate)
       if file then

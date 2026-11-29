@@ -1434,10 +1434,6 @@ impl QueueDispatcher for SmtpDispatcher {
 
         let send_result = match self.tls_policy_veto(dispatcher, &msg).await? {
             Some(response) => Err(ClientError::Rejected(response)),
-            None if msg.grace_failed() => {
-                dispatcher.msgs.pop();
-                return Ok(());
-            }
             None => {
                 self.client
                     .as_mut()
@@ -1534,16 +1530,6 @@ impl QueueDispatcher for SmtpDispatcher {
                 }
                 overall_response.replace(status.response);
             }
-        }
-
-        // Only a real handoff can take the no-spool path. A rewritten status,
-        // a rejection, or an incomplete batch needs ordinary spooling.
-        let complete_handoff = revised_recipient_list.is_empty()
-            && !rewrite_eligible
-            && result_per_rcpt.len() == recipients_this_batch.len()
-            && result_per_rcpt.iter().all(|resp| resp.code == 250);
-        if !complete_handoff {
-            msg.promote_delivery_grace(None).await?;
         }
 
         if rewrite_eligible {
@@ -1714,11 +1700,7 @@ impl QueueDispatcher for SmtpDispatcher {
             // No more recipients means that we can stop tracking
             // this message and remove it from the spool
             dispatcher.msgs.pop();
-            if complete_handoff {
-                SpoolManager::remove_delivered_message(&msg).await?;
-            } else {
-                SpoolManager::remove_failed_message(&msg).await?;
-            }
+            SpoolManager::remove_message(&msg).await?;
 
             let is_connected = self
                 .client
@@ -1740,7 +1722,7 @@ impl QueueDispatcher for SmtpDispatcher {
             msg.set_recipient_list(revised_recipient_list).await?;
             // Persist the reduced envelope even on an immediate retry, which
             // never passes through the scheduled queue's usual save path.
-            msg.save_grace_recipient_list().await?;
+            SpoolManager::request_deferred_save(&msg, &dispatcher.activity);
             dispatcher.msgs.pop();
 
             if transport_error && try_next_host_on_transport_error {

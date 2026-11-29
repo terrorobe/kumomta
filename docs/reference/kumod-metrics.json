@@ -75,6 +75,15 @@
     "pruning": "NonPruning"
   },
   {
+    "name": "deferred_spool_save_failures_total",
+    "help": "Number of failed background save attempts for age-limited deferred messages.",
+    "doc": "{{since('dev')}}",
+    "metric_type": "Counter",
+    "label_names": [],
+    "buckets": [],
+    "pruning": "NonPruning"
+  },
+  {
     "name": "delayed_due_to_message_rate_throttle",
     "help": "Number of times a message was delayed due to max_message_rate",
     "doc": "Delayed in this context means that we moved the message back to its corresponding\nscheduled queue with a short retry time, as well as logging a `Delayed` log\nrecord.\n\nSustained increases in this value may indicate that the configured\nthrottles are too severe for your workload, but it is difficult to make\na definitive and generalized statement in these docs without understanding your\nworkload, policy and the purpose of those throttles.\n\nThe metric is tracked per `queue` label.  The `queue` is the scheduled\nqueue name as described in [Queues](../../queues.md).",

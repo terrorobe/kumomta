@@ -45,7 +45,8 @@ kumo.on('init', function()
       },
     },
     batch_handling = BATCH_HANDLING,
-    delivery_grace_period = os.getenv 'KUMOD_DELIVERY_GRACE_PERIOD',
+    deferred_spool = os.getenv 'KUMOD_MAX_UNSPOOLED_AGE' ~= nil,
+    max_unspooled_age = os.getenv 'KUMOD_MAX_UNSPOOLED_AGE',
     invalid_line_endings = INVALID_LINE_ENDINGS,
   }
 
@@ -68,13 +69,13 @@ kumo.on('init', function()
   end
 
   kumo.define_spool {
-    kind = 'RocksDB',
+    kind = os.getenv 'KUMOD_TEST_SOURCE_SPOOL_KIND' or 'RocksDB',
     name = 'data',
     path = TEST_DIR .. '/data-spool',
   }
 
   kumo.define_spool {
-    kind = 'RocksDB',
+    kind = os.getenv 'KUMOD_TEST_SOURCE_SPOOL_KIND' or 'RocksDB',
     name = 'meta',
     path = TEST_DIR .. '/meta-spool',
   }
