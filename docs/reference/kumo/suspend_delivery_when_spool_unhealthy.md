@@ -62,8 +62,9 @@ transaction for the message had not yet been started:
 !!! danger
     With `kumo.suspend_delivery_when_spool_unhealthy(false)`, delivery
     continues even while the spool is unhealthy. Ingress remains
-    refused (the SMTP banner returns 421 and HTTP ingress endpoints
-    return 503), but in-flight delivery attempts proceed. **A
+    refused (new SMTP connections and `MAIL FROM` on existing connections get
+    `421`; HTTP injection and readiness return `503`), but in-flight delivery
+    attempts proceed. **A
     successful SMTP transaction followed by a failed spool `remove()`
     will leave the message in the spool, where it will be retried on
     the next attempt -- producing a duplicate at the recipient.**

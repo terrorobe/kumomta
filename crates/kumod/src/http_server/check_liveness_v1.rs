@@ -21,10 +21,7 @@ pub async fn check_liveness_v1() -> Response {
                 (503, "load shedding")
             } else if !SpoolManager::get().spool_started() {
                 (503, "waiting for spool startup")
-            } else if let Some(reason) = SpoolManager::get()
-                .spool_unhealthy_reason()
-                .or_else(crate::spool::wal_sync_lag_reason)
-            {
+            } else if let Some(reason) = crate::spool::submission_suspension_reason() {
                 (503, reason)
             } else if kumo_server_common::disk_space::is_over_limit() {
                 (503, "storage is too full")

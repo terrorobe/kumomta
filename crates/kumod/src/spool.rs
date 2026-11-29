@@ -185,8 +185,15 @@ impl ConfigureSpoolWalParams {
     }
 }
 
-/// The ordinary spool pair's WAL admission gate. Independent of delivery suspension.
-pub fn wal_sync_lag_reason() -> Option<&'static str> {
+/// Stop accepting new mail if either spool is unhealthy or its WAL sync is behind.
+/// WAL lag alone does not suspend delivery of already accepted mail.
+pub fn submission_suspension_reason() -> Option<&'static str> {
+    SpoolManager::get()
+        .spool_unhealthy_reason()
+        .or_else(wal_sync_lag_reason)
+}
+
+fn wal_sync_lag_reason() -> Option<&'static str> {
     if !SpoolManager::get().spool_started() {
         return None;
     }
@@ -437,7 +444,7 @@ impl SpoolManager {
     ///
     /// Intended for hot-path load-shedding checks; the underlying Spool
     /// implementations promise this is cheap (atomic load or similar).
-    pub fn spool_unhealthy_reason(&self) -> Option<&'static str> {
+    fn spool_unhealthy_reason(&self) -> Option<&'static str> {
         if !self.started.load(Ordering::SeqCst) {
             return None;
         }

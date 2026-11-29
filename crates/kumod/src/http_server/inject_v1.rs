@@ -1284,10 +1284,7 @@ pub fn activity_for_peer(
             "waiting for spool startup",
         ));
     }
-    if let Some(reason) = SpoolManager::get()
-        .spool_unhealthy_reason()
-        .or_else(crate::spool::wal_sync_lag_reason)
-    {
+    if let Some(reason) = crate::spool::submission_suspension_reason() {
         return Err(AppError::new(StatusCode::SERVICE_UNAVAILABLE, reason));
     }
 

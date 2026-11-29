@@ -1755,10 +1755,7 @@ impl SmtpServerSession {
             return Ok(());
         }
 
-        if let Some(reason) = SpoolManager::get()
-            .spool_unhealthy_reason()
-            .or_else(crate::spool::wal_sync_lag_reason)
-        {
+        if let Some(reason) = crate::spool::submission_suspension_reason() {
             // Bump connection_denied_counter because the operator may care to
             // investigate this, and we don't otherwise log this class of rejection.
             connection_denied_counter().inc();
@@ -2028,7 +2025,7 @@ impl SmtpServerSession {
                         .await?;
                         continue;
                     }
-                    if let Some(reason) = crate::spool::wal_sync_lag_reason() {
+                    if let Some(reason) = crate::spool::submission_suspension_reason() {
                         self.write_response(
                             421,
                             format!("4.3.2 {} {reason}. Try later", self.params.hostname),

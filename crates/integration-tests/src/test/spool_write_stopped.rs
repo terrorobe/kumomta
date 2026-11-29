@@ -4,6 +4,7 @@ use k9::assert_equal;
 use kumo_log_types::{JsonLogRecord, RecordType};
 use rfc5321::client::{ClientError, SmtpClient};
 use rfc5321::client_types::SmtpClientTimeouts;
+use rfc5321::parser::Command;
 use rfc5321::Response;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -24,6 +25,16 @@ async fn read_smtp_banner(daemon: &KumoDaemon) -> anyhow::Result<Response> {
     .await?;
     let timeout = client.timeouts().connect_timeout;
     Ok(client.read_response(None, timeout).await?)
+}
+
+/// Check MAIL FROM itself so a later rejection at DATA cannot mask a missed gate.
+async fn mail_from(client: &mut SmtpClient) -> anyhow::Result<Response> {
+    Ok(client
+        .send_command(&Command::MailFrom {
+            address: "sender@example.com".try_into()?,
+            parameters: vec![],
+        })
+        .await?)
 }
 
 /// Histogram of log dispositions keyed by
@@ -173,11 +184,7 @@ async fn spool_write_stopped_load_shedding() -> anyhow::Result<()> {
         );
     }
 
-    // Open a persistent SMTP connection *before* introducing the
-    // corruption.  This connection is past the per-connection
-    // load-shedding check, so the gate must engage at a deeper layer
-    // (the message-store path) to refuse subsequent transactions on
-    // it.  Send one message now to prove the connection is healthy.
+    // Keep an admitted session open across the change in spool health.
     let mut persistent = daemon.smtp_client().await?;
     {
         let resp = MailGenParams::default()
@@ -231,33 +238,12 @@ async fn spool_write_stopped_load_shedding() -> anyhow::Result<()> {
         );
     }
 
-    // The persistent connection opened before the gate latched is
-    // still alive at the TCP layer (it cleared the connect-time
-    // check) but must now fail when attempting another transaction:
-    // the gate is enforced in the spool store path that is invoked
-    // during DATA processing.  The SMTP server recognizes the
-    // underlying SpoolUnhealthyError via root_cause inspection and
-    // returns the same 421 response we use at the banner-level
-    // load-shed check, so the wire-visible text is identical
-    // regardless of which layer observed the condition.
-    {
-        let err = MailGenParams::default()
-            .send(&mut persistent)
-            .await
-            .unwrap_err()
-            .downcast::<ClientError>()
-            .context("downcast ClientError")?;
-        match err {
-            ClientError::Rejected(resp) => {
-                assert_equal!(resp.code, 421);
-                assert_equal!(
-                    resp.content,
-                    "kumo.test the spool is not accepting writes. Try later"
-                );
-            }
-            other => anyhow::bail!("unexpected client error: {other:?}"),
-        }
-    }
+    let reply = mail_from(&mut persistent).await?;
+    assert_equal!(reply.code, 421);
+    assert_equal!(
+        reply.content,
+        "kumo.test the spool is not accepting writes. Try later"
+    );
 
     // HTTP liveness must report 503 with the reason.
     {
@@ -314,9 +300,9 @@ async fn spool_write_stopped_load_shedding() -> anyhow::Result<()> {
 }
 
 /// Hold a message until the WAL gate closes, then release it for delivery
-/// while both HTTP admission endpoints are refusing new traffic.
+/// while the SMTP and HTTP submission paths refuse new traffic.
 #[tokio::test]
-async fn periodic_wal_lag_sheds_http_ingress_but_allows_delivery() -> anyhow::Result<()> {
+async fn periodic_wal_lag_sheds_ingress_but_allows_delivery() -> anyhow::Result<()> {
     let mut daemon = DaemonWithMaildirOptions::new()
         .policy_file("source-rocks-spool.lua")
         .env("KUMOD_TEST_WAL_SYNC_POLICY", "periodic:1h")
@@ -332,6 +318,7 @@ async fn periodic_wal_lag_sheds_http_ingress_but_allows_delivery() -> anyhow::Re
             "hold until WAL lag gate closes",
         ])
         .await?;
+    let mut persistent = daemon.smtp_client().await?;
     assert_eq!(send_one(&daemon).await?, 250);
     let client = kumo_http_client::builder().build()?;
     let base = format!("http://{}", daemon.source.listener("http"));
@@ -348,6 +335,16 @@ async fn periodic_wal_lag_sheds_http_ingress_but_allows_delivery() -> anyhow::Re
         }
     })
     .await??;
+    for reply in [
+        read_smtp_banner(&daemon.source).await?,
+        mail_from(&mut persistent).await?,
+    ] {
+        assert_eq!(reply.code, 421);
+        assert_eq!(
+            reply.content,
+            "kumo.test spool WAL sync lag exceeds the limit. Try later"
+        );
+    }
     let response = client
         .post(format!("{base}/api/inject/v1"))
         .json(&serde_json::json!({
