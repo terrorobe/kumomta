@@ -2069,6 +2069,14 @@ impl Dispatcher {
 
             match result {
                 Err(err) => {
+                    for msg in &dispatcher.msgs {
+                        if let Err(save_err) = msg.promote_delivery_grace(None).await {
+                            tracing::error!(
+                                "promoting {} after connection failure: {save_err:#}",
+                                msg.id()
+                            );
+                        }
+                    }
                     connection_failure_classifications.push(ConnectionFailureKind::classify(&err));
                     connection_failures.push(format!("{err:#}"));
                     if !queue_dispatcher
@@ -2328,6 +2336,10 @@ impl Dispatcher {
             self.name
         ))?;
 
+        self.msgs.retain(|msg| !msg.grace_failed());
+        if self.msgs.is_empty() {
+            return Ok(());
+        }
         self.delivered_this_connection += self.msgs.len();
 
         if let Err(err) = queue_dispatcher
@@ -2491,7 +2503,7 @@ impl Dispatcher {
                     tracing::error!("error requeuing for bulk {} operation: {err:#}", self.name);
                 }
             } else if response.is_permanent() {
-                SpoolManager::remove_from_spool(*msg.id()).await.ok();
+                SpoolManager::remove_failed_message(&msg).await.ok();
             }
         }
     }
@@ -2547,13 +2559,16 @@ impl Dispatcher {
         }
         while self.msgs.len() < queue_dispatcher.max_batch_size() {
             if let Some(msg) = self.ready.pop() {
+                if msg.grace_failed() {
+                    continue;
+                }
                 if let Ok(queue_name) = msg.get_queue_name().await {
                     if let Some(entry) = AdminBounceEntry::cached_get_for_queue_name(
                         &queue_name,
                         &self.active_bounce,
                     ) {
                         entry.log(msg.clone(), Some(&queue_name)).await;
-                        SpoolManager::remove_from_spool(*msg.id()).await.ok();
+                        SpoolManager::remove_failed_message(&msg).await.ok();
                         continue;
                     }
                     if let Some(suspend) = AdminSuspendEntry::get_for_queue_name(&queue_name) {

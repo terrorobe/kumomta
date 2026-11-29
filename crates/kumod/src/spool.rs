@@ -9,17 +9,18 @@ use kumo_server_common::disk_space::{MinFree, MonitoredPath};
 use kumo_server_lifecycle::{Activity, LifeCycle, ShutdownSubcription, ShuttingDownError};
 use kumo_server_memory::subscribe_to_memory_status_changes_async;
 use kumo_server_runtime::spawn;
+use message::delivery_grace::TerminalDisposition;
 use message::Message;
 use mlua::{Lua, Value};
 use rfc5321::{EnhancedStatusCode, Response};
 use serde::Deserialize;
 use spool::local_disk::LocalDiskSpool;
-use spool::rocks::{RocksSpool, RocksSpoolParams};
+use spool::rocks::{RocksSpool, RocksSpoolParams, WalSyncPolicy};
 use spool::{get_data_spool, get_meta_spool, Spool as SpoolTrait, SpoolEntry, SpoolId};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, LazyLock, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -27,6 +28,7 @@ use uuid::Uuid;
 
 static MANAGER: LazyLock<SpoolManager> = LazyLock::new(SpoolManager::new);
 static SPOOLIN_THREADS: AtomicUsize = AtomicUsize::new(0);
+static SPOOL_WAL: OnceLock<Option<WalSyncPolicy>> = OnceLock::new();
 
 pub fn set_spoolin_threads(n: usize) {
     SPOOLIN_THREADS.store(n, Ordering::SeqCst);
@@ -138,6 +140,55 @@ async fn define_spool(params: DefineSpoolParams) -> anyhow::Result<()> {
         .await
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigureSpoolWalParams {
+    wal_sync_policy: String,
+    max_wal_sync_lag: Option<String>,
+}
+
+impl ConfigureSpoolWalParams {
+    fn policy(&self) -> anyhow::Result<WalSyncPolicy> {
+        if let Some(value) = self.wal_sync_policy.strip_prefix("periodic:") {
+            let interval = humantime::parse_duration(value).context("periodic WAL interval")?;
+            anyhow::ensure!(
+                !interval.is_zero(),
+                "periodic WAL interval must be positive"
+            );
+            let max_lag = self
+                .max_wal_sync_lag
+                .as_deref()
+                .map(humantime::parse_duration)
+                .transpose()
+                .context("max_wal_sync_lag")?;
+            anyhow::ensure!(
+                max_lag != Some(Duration::ZERO),
+                "max_wal_sync_lag must be positive"
+            );
+            return Ok(WalSyncPolicy::Periodic { interval, max_lag });
+        }
+        anyhow::ensure!(
+            self.max_wal_sync_lag.is_none(),
+            "max_wal_sync_lag requires a periodic WAL policy"
+        );
+        match self.wal_sync_policy.as_str() {
+            "system" => Ok(WalSyncPolicy::System),
+            "on_save" => Ok(WalSyncPolicy::OnSave),
+            _ => anyhow::bail!("wal_sync_policy must be system, on_save or periodic:<interval>"),
+        }
+    }
+}
+
+/// The ordinary spool pair's WAL admission gate. Independent of delivery suspension.
+pub fn wal_sync_lag_reason() -> Option<&'static str> {
+    if !SpoolManager::get().spool_started() {
+        return None;
+    }
+    get_data_spool()
+        .wal_sync_lag_reason()
+        .or_else(|| get_meta_spool().wal_sync_lag_reason())
+}
+
 /// When true (the default), an unhealthy spool also pauses delivery,
 /// not just ingress, in order to limit the duplicate-delivery
 /// exposure window if rocksdb cannot satisfy `remove()` after a
@@ -201,6 +252,23 @@ pub async fn log_and_requeue_for_unhealthy_spool(
 
 pub fn register(lua: &Lua) -> anyhow::Result<()> {
     let kumo_mod = get_or_create_module(lua, "kumo")?;
+    kumo_mod.set(
+        "configure_spool_wal",
+        lua.create_function(|lua, params: Value| {
+            if lua
+                .globals()
+                .get::<Option<String>>("_KUMO_CURRENT_EVENT")?
+                .as_deref()
+                != Some("init")
+            {
+                return Err(any_err("configure_spool_wal must be called during init"));
+            }
+            let params: ConfigureSpoolWalParams = from_lua_value(lua, params)?;
+            SPOOL_WAL
+                .set(Some(params.policy().map_err(any_err)?))
+                .map_err(|_| any_err("configure_spool_wal can only be called once, during init"))
+        })?,
+    )?;
     kumo_mod.set(
         "define_spool",
         lua.create_async_function(|lua, params: Value| async move {
@@ -369,6 +437,21 @@ impl SpoolManager {
         }
         let (data, meta) = Self::get_data_meta();
         data.unhealthy_reason().or_else(|| meta.unhealthy_reason())
+    }
+
+    pub async fn remove_delivered_message(msg: &Message) -> anyhow::Result<()> {
+        Self::finish_message(msg, TerminalDisposition::Delivered).await
+    }
+
+    pub async fn remove_failed_message(msg: &Message) -> anyhow::Result<()> {
+        Self::finish_message(msg, TerminalDisposition::Failed).await
+    }
+
+    async fn finish_message(msg: &Message, disposition: TerminalDisposition) -> anyhow::Result<()> {
+        if msg.finish_delivery_grace(disposition).await? {
+            return Ok(());
+        }
+        Self::remove_from_spool(*msg.id()).await
     }
 
     pub async fn remove_from_spool(id: SpoolId) -> anyhow::Result<()> {
@@ -641,6 +724,18 @@ impl SpoolManager {
 
             anyhow::ensure!(!named.is_empty(), "No spools have been defined");
 
+            // Apply after init so the policy can be declared before or after either
+            // define_spool call. Neither database is visible to ingress yet.
+            if let Some(policy) = SPOOL_WAL.get_or_init(|| None) {
+                for name in ["data", "meta"] {
+                    named
+                        .get(name)
+                        .with_context(|| format!("configure_spool_wal requires a '{name}' spool"))?
+                        .configure_wal(*policy)
+                        .with_context(|| format!("configuring {name} spool WAL"))?;
+                }
+            }
+
             for (name, spool) in named.iter_mut() {
                 let is_meta = name == "meta";
 
@@ -822,6 +917,37 @@ impl SpoolManager {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn wal_settings_apply_only_to_the_selected_policy() {
+        let parse = |policy: &str, lag: Option<&str>| {
+            ConfigureSpoolWalParams {
+                wal_sync_policy: policy.to_string(),
+                max_wal_sync_lag: lag.map(str::to_string),
+            }
+            .policy()
+        };
+        assert_eq!(parse("system", None).unwrap(), WalSyncPolicy::System);
+        assert_eq!(parse("on_save", None).unwrap(), WalSyncPolicy::OnSave);
+        assert_eq!(
+            parse("periodic:5s", Some("15s")).unwrap(),
+            WalSyncPolicy::Periodic {
+                interval: Duration::from_secs(5),
+                max_lag: Some(Duration::from_secs(15)),
+            }
+        );
+        for (policy, lag) in [
+            ("periodic", None),
+            ("periodic:0s", None),
+            ("invalid", None),
+            ("periodic:5s", Some("0s")),
+            ("periodic:5s", Some("invalid")),
+            ("system", Some("15s")),
+            ("on_save", Some("15s")),
+        ] {
+            assert!(parse(policy, lag).is_err(), "{policy} {lag:?}");
+        }
+    }
 
     #[test]
     fn omitted_kind_on_empty_dir_recommends_rocksdb() {

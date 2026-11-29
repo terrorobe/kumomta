@@ -141,11 +141,7 @@ impl QueueManager {
                 // that spool_was_deferred, because we don't know if someone
                 // called msg:save() in some lua code, or if some other logic
                 // may be have decided to spool it anyway.
-                if let Err(err) = SpoolManager::remove_from_spool(*msg.id()).await {
-                    // Note that, at the time of writing this comment,
-                    // SpoolManager::remove_from_spool never returns an error.
-                    // But let's add some logic here to surface one if it
-                    // starts to do so in the future.
+                if let Err(err) = SpoolManager::remove_failed_message(&msg).await {
                     if !spool_was_deferred {
                         tracing::error!("remove_from_spool({}) failed: {err:#}", msg.id());
                     }
@@ -197,6 +193,14 @@ impl QueueManager {
         response: Response,
         context: InsertContext,
     ) -> anyhow::Result<()> {
+        if let Err(err) = msg.promote_delivery_grace(None).await {
+            // Admission reports this failure to the upstream client. Do not
+            // requeue it, or abort a dispatcher's drain of unrelated messages.
+            if msg.grace_failed() {
+                return Ok(());
+            }
+            return Err(err);
+        }
         if !msg.is_meta_loaded() {
             msg.load_meta().await?;
         }
@@ -268,7 +272,7 @@ impl QueueManager {
                                 recipient_list: None,
                             })
                             .await;
-                            SpoolManager::remove_from_spool(*msg.id()).await.ok();
+                            SpoolManager::remove_failed_message(&msg).await.ok();
                             return Ok(());
                         }
 

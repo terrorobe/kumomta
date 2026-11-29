@@ -5,6 +5,9 @@
     You should satisfy yourself that your system is able to recognize and
     deal with that scenario if/when it arises.
 
+This setting cannot be enabled together with an explicit
+[delivery_grace_period](delivery_grace_period.md).
+
 When set to `true`, incoming messages are retained in memory until after
 their first transient delivery failure.
 

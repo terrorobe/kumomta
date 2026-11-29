@@ -312,7 +312,7 @@ impl QueueDispatcher for LuaQueueDispatcher {
                                 recipient_list: None, // FIXME: multi recipient?
                             })
                             .await;
-                            SpoolManager::remove_from_spool(*msg.id()).await?;
+                            SpoolManager::remove_failed_message(&msg).await?;
                         }
                     }
                 } else {
@@ -351,7 +351,7 @@ impl QueueDispatcher for LuaQueueDispatcher {
                         recipient_list: None, // FIXME: multi recipient?
                     })
                     .await;
-                    SpoolManager::remove_from_spool(*msg.id()).await?;
+                    SpoolManager::remove_delivered_message(&msg).await?;
                     dispatcher.metrics.inc_delivered();
                 }
             }

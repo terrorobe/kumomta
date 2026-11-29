@@ -7,6 +7,7 @@ mod bad_source_address;
 mod bare_lf_line_length;
 mod broken_first_choice_mx;
 mod dane;
+mod delivery_grace;
 mod disconnect_in_data;
 mod disconnect_in_mail_from;
 mod disconnect_peer_idle_out;

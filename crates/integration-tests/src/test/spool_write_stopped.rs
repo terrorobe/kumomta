@@ -313,6 +313,79 @@ async fn spool_write_stopped_load_shedding() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Hold a message until the WAL gate closes, then release it for delivery
+/// while both HTTP admission endpoints are refusing new traffic.
+#[tokio::test]
+async fn periodic_wal_lag_sheds_http_ingress_but_allows_delivery() -> anyhow::Result<()> {
+    let mut daemon = DaemonWithMaildirOptions::new()
+        .policy_file("source-rocks-spool.lua")
+        .env("KUMOD_TEST_WAL_SYNC_POLICY", "periodic:1h")
+        .env("KUMOD_TEST_MAX_WAL_SYNC_LAG", "1ms")
+        .start()
+        .await?;
+    let hold: kumo_api_types::SuspendV1Response = daemon
+        .kcli_json([
+            "suspend",
+            "--domain",
+            "example.com",
+            "--reason",
+            "hold until WAL lag gate closes",
+        ])
+        .await?;
+    assert_eq!(send_one(&daemon).await?, 250);
+    let client = kumo_http_client::builder().build()?;
+    let base = format!("http://{}", daemon.source.listener("http"));
+    let ready = format!("{base}/api/check-liveness/v1");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let response = client.get(&ready).send().await?;
+            if response.status().as_u16() == 503
+                && response.text().await? == "spool WAL sync lag exceeds the limit"
+            {
+                return anyhow::Ok(());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await??;
+    let response = client
+        .post(format!("{base}/api/inject/v1"))
+        .json(&serde_json::json!({
+            "envelope_sender": "sender@example.com",
+            "recipients": [{"email": "recipient@example.com"}],
+            "content": "Subject: rejected\n\nBody",
+        }))
+        .send()
+        .await?;
+    assert_eq!(response.status().as_u16(), 503);
+    assert_eq!(
+        response.text().await?,
+        "Error: spool WAL sync lag exceeds the limit"
+    );
+
+    daemon
+        .kcli(["suspend-cancel", "--id", &hold.id.to_string()])
+        .await?;
+    daemon
+        .source
+        .kcli_text([
+            "rebind",
+            "--everything",
+            "--always-flush",
+            "--reason",
+            "test WAL lag during delivery",
+        ])
+        .await?;
+    assert!(
+        daemon
+            .wait_for_maildir_count(1, Duration::from_secs(60))
+            .await
+    );
+    assert_eq!(client.get(&ready).send().await?.status().as_u16(), 503);
+    daemon.stop_both().await?;
+    Ok(())
+}
+
 /// Happy-path counterpart to the corruption tests below: verifies
 /// that a rocksdb-backed spool survives a graceful stop/start with no
 /// tampering, i.e. queued messages are still present and deliverable

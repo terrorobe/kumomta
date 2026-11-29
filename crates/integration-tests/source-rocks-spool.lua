@@ -51,6 +51,14 @@ kumo.on('init', function()
     listen = '127.0.0.1:0',
   }
 
+  local wal_policy = os.getenv 'KUMOD_TEST_WAL_SYNC_POLICY'
+  if wal_policy then
+    kumo.configure_spool_wal {
+      wal_sync_policy = wal_policy,
+      max_wal_sync_lag = os.getenv 'KUMOD_TEST_MAX_WAL_SYNC_LAG',
+    }
+  end
+
   local rocks_params = {
     -- Tiny write_buffer_size forces fast SST production so that the
     -- test can drive rocksdb through its flush/compact lifecycle in

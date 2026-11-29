@@ -1,4 +1,5 @@
 use self::health::{Health, Policy};
+use self::wal::Wal;
 use crate::{
     Spool, SpoolBackpressureTimeout, SpoolCallerDeadlineExceeded, SpoolEntry, SpoolId,
     SpoolUnhealthyError,
@@ -19,13 +20,16 @@ use rocksdb::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::{sleep, timeout_at};
 
 mod health;
+mod wal;
+
+pub use wal::WalSyncPolicy;
 
 #[derive(Serialize, Deserialize, Debug)]
 pub struct RocksSpoolParams {
@@ -266,6 +270,7 @@ pub struct RocksSpool {
     /// Error observations and the gate shared by foreground operations
     /// and the monitor.
     health: Arc<Health>,
+    wal: Arc<OnceLock<Wal>>,
     store_deadline: Duration,
 }
 
@@ -357,7 +362,7 @@ impl RocksSpool {
     /// waits.
     async fn write_with_backpressure(
         &self,
-        opts: WriteOptions,
+        force_sync: bool,
         caller_deadline: Option<Instant>,
         permits: Option<Arc<Semaphore>>,
         apply: impl Fn(&mut WriteBatch),
@@ -375,9 +380,23 @@ impl RocksSpool {
             return Err(SpoolUnhealthyError.into());
         }
 
-        let mut batch = WriteBatch::default();
-        apply(&mut batch);
-        match self.db.write_opt(batch, &opts) {
+        let wal = self.wal.get();
+        let sync = force_sync || matches!(wal, Some(Wal::OnSave));
+        let mut opts = WriteOptions::default();
+        opts.set_sync(sync);
+        opts.set_no_slowdown(true);
+        let try_write = || {
+            let mut batch = WriteBatch::default();
+            apply(&mut batch);
+            self.db.write_opt(batch, &opts)?;
+            if !sync {
+                if let Some(Wal::Periodic(periodic)) = wal {
+                    periodic.record_write();
+                }
+            }
+            Ok::<_, rocksdb::Error>(())
+        };
+        match try_write() {
             Ok(()) => return Ok(()),
             Err(err) if err.kind() == ErrorKind::Incomplete => {}
             Err(err) => {
@@ -406,9 +425,7 @@ impl RocksSpool {
             sleep(backoff).await;
             backoff = (backoff * 2).min(BACKOFF_MAX);
 
-            let mut batch = WriteBatch::default();
-            apply(&mut batch);
-            match self.db.write_opt(batch, &opts) {
+            match try_write() {
                 Ok(()) => return Ok(()),
                 Err(err) if err.kind() == ErrorKind::Incomplete => continue,
                 Err(err) => {
@@ -509,8 +526,10 @@ impl RocksSpool {
         let health = Arc::new(Health::new(0, policy, format!("{}", path.display())));
         let store_deadline = p.store_deadline;
 
+        let wal = Arc::new(OnceLock::new());
         tokio::spawn(metrics_monitor(
             Arc::downgrade(&db),
+            Arc::downgrade(&wal),
             Arc::downgrade(&health),
             format!("{}", path.display()),
         ));
@@ -522,6 +541,7 @@ impl RocksSpool {
             limit_concurrent_loads,
             limit_concurrent_removes,
             health,
+            wal,
             store_deadline,
         })
     }
@@ -571,12 +591,8 @@ impl Spool for RocksSpool {
         force_sync: bool,
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
-        let mut opts = WriteOptions::default();
-        opts.set_sync(force_sync);
-        opts.set_no_slowdown(true);
-
         self.write_with_backpressure(
-            opts,
+            force_sync,
             deadline,
             self.limit_concurrent_stores.clone(),
             |batch| batch.put(id.as_bytes(), &*data),
@@ -585,12 +601,12 @@ impl Spool for RocksSpool {
     }
 
     async fn remove(&self, id: SpoolId) -> anyhow::Result<()> {
-        let mut opts = WriteOptions::default();
-        opts.set_no_slowdown(true);
-
-        self.write_with_backpressure(opts, None, self.limit_concurrent_removes.clone(), |batch| {
-            batch.delete(id.as_bytes())
-        })
+        self.write_with_backpressure(
+            false,
+            None,
+            self.limit_concurrent_removes.clone(),
+            |batch| batch.delete(id.as_bytes()),
+        )
         .await
     }
 
@@ -621,9 +637,26 @@ impl Spool for RocksSpool {
     }
 
     async fn shutdown(&self) -> anyhow::Result<()> {
+        let wal_result = match self.wal.get() {
+            Some(Wal::Periodic(wal)) => wal.shutdown().await,
+            _ => Ok(()),
+        };
         let db = self.db.clone();
         tokio::task::spawn_blocking(move || db.cancel_all_background_work(true)).await?;
-        Ok(())
+        wal_result
+    }
+
+    fn configure_wal(&self, policy: WalSyncPolicy) -> anyhow::Result<()> {
+        self.wal
+            .set(Wal::new(policy, self.db.clone(), &self.runtime)?)
+            .map_err(|_| anyhow::anyhow!("WAL policy already configured"))
+    }
+
+    fn wal_sync_lag_reason(&self) -> Option<&'static str> {
+        match self.wal.get() {
+            Some(Wal::Periodic(wal)) => wal.reason(),
+            _ => None,
+        }
     }
 
     fn unhealthy_reason(&self) -> Option<&'static str> {
@@ -1131,7 +1164,12 @@ static ACTUAL_DELAYED_WRITE_RATE_METRIC: IntGaugeVec(
     );
 }
 
-async fn metrics_monitor(db: Weak<DB>, health: Weak<Health>, path: String) {
+async fn metrics_monitor(
+    db: Weak<DB>,
+    wal: Weak<OnceLock<Wal>>,
+    health: Weak<Health>,
+    path: String,
+) {
     let mem_table_total = MEM_TABLE_TOTAL
         .get_metric_with_label_values(&[path.as_str()])
         .unwrap();
@@ -1169,6 +1207,9 @@ async fn metrics_monitor(db: Weak<DB>, health: Weak<Health>, path: String) {
     loop {
         match db.upgrade() {
             Some(db) => {
+                if let Some(Wal::Periodic(wal)) = wal.upgrade().as_deref().and_then(OnceLock::get) {
+                    wal.sample_metrics(&path);
+                }
                 match get_memory_usage_stats(Some(&[&db]), None) {
                     Ok(stats) => {
                         mem_table_total.set(stats.mem_table_total as i64);

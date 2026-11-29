@@ -730,9 +730,8 @@ impl Queue {
             let result =
                 QMAINT_RUNTIME.spawn("bounce_all remove_from_spool".to_string(), async move {
                     for msg in msgs {
-                        let id = *msg.id();
-                        bounce.log(msg, Some(&name)).await;
-                        SpoolManager::remove_from_spool(id).await.ok();
+                        bounce.log(msg.clone(), Some(&name)).await;
+                        SpoolManager::remove_failed_message(&msg).await.ok();
                     }
                 });
             if let Err(err) = result {
@@ -832,7 +831,7 @@ impl Queue {
             recipient_list: None,
         })
         .await;
-        SpoolManager::remove_from_spool(id).await?;
+        SpoolManager::remove_failed_message(msg).await?;
         Ok(true)
     }
 
@@ -884,6 +883,9 @@ impl Queue {
                 } else {
                     tracing::trace!("insert_delayed, locking timeq {}", msg.id());
 
+                    // Do not publish a grace message to a long-lived timer if
+                    // we cannot take responsibility for it.
+                    msg.promote_delivery_grace(None).await?;
                     match self.timeq_insert(msg.clone()) {
                         Ok(_) => {
                             if let Err(err) = self.did_insert_delayed(msg.clone(), context).await {
@@ -1055,6 +1057,9 @@ impl Queue {
         mut context: InsertContext,
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
+        if msg.grace_failed() {
+            return Ok(());
+        }
         // Spool-health check goes before any other admin action.  A
         // bounce or suspend cleanup would call into the spool's
         // remove path that we cannot satisfy while unhealthy, so we
@@ -1070,9 +1075,8 @@ impl Queue {
         if let Some(b) =
             AdminBounceEntry::cached_get_for_queue_name(&self.name, &self.active_bounce)
         {
-            let id = *msg.id();
-            b.log(msg, Some(&self.name)).await;
-            SpoolManager::remove_from_spool(id).await.ok();
+            b.log(msg.clone(), Some(&self.name)).await;
+            SpoolManager::remove_failed_message(&msg).await.ok();
             return Ok(());
         }
 
@@ -1252,6 +1256,14 @@ impl Queue {
     ) -> anyhow::Result<()> {
         tracing::trace!("insert_ready {}", msg.id());
 
+        // Deferred injection and the HTTP generator transfer responsibility to
+        // policy rather than completing an external handoff. Persist first.
+        if matches!(
+            self.queue_config.borrow().protocol,
+            DeliveryProto::HttpInjectionGenerator | DeliveryProto::DeferredSmtpInjection
+        ) {
+            msg.promote_delivery_grace(deadline).await?;
+        }
         match &self.queue_config.borrow().protocol {
             DeliveryProto::Smtp { .. }
             | DeliveryProto::Lua { .. }
@@ -1440,7 +1452,7 @@ impl Queue {
                 // into the "null" queue, and there will be an AdminRebind
                 // log entry recording that
                 spawn("remove from spool", async move {
-                    SpoolManager::remove_from_spool(*msg.id()).await
+                    SpoolManager::remove_failed_message(&msg).await
                 })?;
                 Ok(())
             }
@@ -1599,7 +1611,7 @@ impl Queue {
                     // message has reached its final disposition and
                     // must now be removed
                     spawn("remove from spool", async move {
-                        SpoolManager::remove_from_spool(*msg.id()).await
+                        SpoolManager::remove_delivered_message(&msg).await
                     })?;
                     Ok(())
                 }
@@ -1619,10 +1631,12 @@ impl Queue {
         *self.last_change.lock() = Instant::now();
 
         tracing::trace!("insert msg {}", msg.id());
+        if msg.grace_failed() {
+            return Ok(());
+        }
         if let Some(b) = AdminBounceEntry::get_for_queue_name(&self.name) {
-            let id = *msg.id();
-            b.log(msg, Some(&self.name)).await;
-            SpoolManager::remove_from_spool(id).await?;
+            b.log(msg.clone(), Some(&self.name)).await;
+            SpoolManager::remove_failed_message(&msg).await?;
             return Ok(());
         }
 

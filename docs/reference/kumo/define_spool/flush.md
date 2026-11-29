@@ -1,12 +1,11 @@
 # flush
 
-Whether to flush data to storage after each write. The default is `false`.
-When set to `true`, a backend specific means of flushing OS buffers to storage
-will be used after each write to encourage maximum durability of writes.
+The default is `false`. For LocalDisk, `true` syncs each message file before
+moving it into the spool, which can significantly reduce throughput.
 
-Setting `flush=true` can be incredibly harmful to throughput, and, depending
-on your local storage device and filesystem selection, may not meaningfully
-increase durability.
+For RocksDB, `true` selects `fsync` rather than `fdatasync` where supported;
+it does not request a WAL sync after every write. Use
+[kumo.configure_spool_wal](../configure_spool_wal.md) to choose when to sync.
 
 ```lua
 kumo.on('init', function()

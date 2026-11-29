@@ -45,6 +45,7 @@ kumo.on('init', function()
       },
     },
     batch_handling = BATCH_HANDLING,
+    delivery_grace_period = os.getenv 'KUMOD_DELIVERY_GRACE_PERIOD',
     invalid_line_endings = INVALID_LINE_ENDINGS,
   }
 

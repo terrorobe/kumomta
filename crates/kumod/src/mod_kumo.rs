@@ -68,6 +68,7 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
         "start_esmtp_listener",
         lua.create_async_function(|lua, params: Value| async move {
             let params: EsmtpListenerParams = from_lua_value(&lua, params)?;
+            params.validate_spooling().map_err(any_err)?;
             if !config::is_validating() {
                 params.run().await.map_err(any_err)?;
             }

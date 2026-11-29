@@ -256,7 +256,7 @@ impl QueueDispatcher for XferDispatcher {
             })
             .await;
 
-            SpoolManager::remove_from_spool(*msg.id()).await?;
+            SpoolManager::remove_delivered_message(&msg).await?;
         }
         dispatcher.metrics.inc_delivered();
 

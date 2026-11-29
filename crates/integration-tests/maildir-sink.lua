@@ -144,6 +144,17 @@ kumo.on('smtp_server_mail_from', function(sender, conn_meta)
 end)
 
 kumo.on('smtp_server_message_received', function(msg)
+  local gate = os.getenv 'KUMOD_TEST_DATA_GATE'
+  if gate then
+    while true do
+      local file = io.open(gate)
+      if file then
+        file:close()
+        break
+      end
+      kumo.time.sleep(0.01)
+    end
+  end
   local sender = msg:sender().user
   if utils.starts_with(sender, 'disconnect-in-data-no-421') then
     kumo.disconnect(451, 'disconnecting ' .. sender, 'ForceDisconnect')

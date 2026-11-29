@@ -7,7 +7,8 @@ kumo.define_spool { PARAMS }
 Defines a named spool storage backend.
 
 KumoMTA uses separate storage areas for metadata and message contents, named
-`"meta"` and `"data"` respectively.
+`"meta"` and `"data"` respectively. When both use RocksDB, you can configure
+when their write-ahead logs sync with [kumo.configure_spool_wal](../configure_spool_wal.md).
 
 This function should be called only from inside your [init](../../events/init.md)
 event handler.
