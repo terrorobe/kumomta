@@ -108,12 +108,6 @@ pub trait Spool: Send + Sync {
         Ok(())
     }
 
-    /// Configure an ordinary RocksDB spool before publishing it for use.
-    #[cfg(feature = "rocksdb")]
-    fn configure_wal(&self, _policy: rocks::WalSyncPolicy) -> anyhow::Result<()> {
-        anyhow::bail!("configure_spool_wal requires a RocksDB spool")
-    }
-
     /// Ingress-only: do not use this condition to suspend delivery or refuse deletes.
     fn wal_sync_lag_reason(&self) -> Option<&'static str> {
         None

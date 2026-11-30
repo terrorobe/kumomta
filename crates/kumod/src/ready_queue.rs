@@ -1135,22 +1135,9 @@ impl ReadyQueue {
             MemoryStatus::Ok => MemoryReductionPolicy::NoShrink,
         };
         if action != MemoryReductionPolicy::NoShrink {
-            self.shrink_for_pressure(msg, action).await.ok();
-        }
-    }
-
-    async fn shrink_for_pressure(
-        &self,
-        msg: &Message,
-        action: MemoryReductionPolicy,
-    ) -> anyhow::Result<bool> {
-        if msg.has_age_limited_spooling() {
-            return Queue::save_if_needed(msg, action, &self.activity).await;
-        }
-        match action {
-            MemoryReductionPolicy::NoShrink => Ok(false),
-            MemoryReductionPolicy::ShrinkDataAndMeta => msg.save_and_shrink().await,
-            MemoryReductionPolicy::ShrinkData => msg.save_and_shrink_data().await,
+            Queue::save_if_needed(msg, action, &self.activity)
+                .await
+                .ok();
         }
     }
 
@@ -1226,9 +1213,12 @@ impl ReadyQueue {
 
         for msg in self.ready.take_list() {
             seen += 1;
-            if let Ok(true) = self
-                .shrink_for_pressure(&msg, MemoryReductionPolicy::ShrinkDataAndMeta)
-                .await
+            if let Ok(true) = Queue::save_if_needed(
+                &msg,
+                MemoryReductionPolicy::ShrinkDataAndMeta,
+                &self.activity,
+            )
+            .await
             {
                 count += 1;
             }

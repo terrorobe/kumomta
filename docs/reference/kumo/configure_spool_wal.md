@@ -4,7 +4,8 @@
 
 Choose when RocksDB syncs the write-ahead logs (WALs) for the `data` and
 `meta` spools. Call this function once in [init](../events/init.md), before
-or after [defining the spools](define_spool/index.md). Both must use RocksDB.
+[defining either spool](define_spool/index.md). Both must use RocksDB. Other
+named spools do not use this policy.
 Omitting the call preserves existing behavior for all spool backends.
 
 ```lua
@@ -51,9 +52,7 @@ an outstanding sync error or excessive lag. Storage errors can independently
 trigger [spool health protection](suspend_delivery_when_spool_unhealthy.md).
 
 Use [rocks_spool_wal_syncs_total](../metrics/kumod/rocks_spool_wal_syncs_total.md)
-(labels `path`, `result`) to see successful syncs and failures. Compare increases
-in [rocks_spool_wal_writes_synced_total](../metrics/kumod/rocks_spool_wal_writes_synced_total.md)
-with successful syncs for the same path to measure grouping. The spool monitor
+(labels `path`, `result`) to see successful syncs and failures. The spool monitor
 samples [rocks_spool_wal_pending_age_milliseconds](../metrics/kumod/rocks_spool_wal_pending_age_milliseconds.md)
 and [rocks_spool_wal_ingress_blocked](../metrics/kumod/rocks_spool_wal_ingress_blocked.md)
 per path every five seconds; admission checks use current state, not the sampled

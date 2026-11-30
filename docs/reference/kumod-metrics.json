@@ -1258,17 +1258,6 @@
     "pruning": "NonPruning"
   },
   {
-    "name": "rocks_spool_wal_writes_synced_total",
-    "help": "Number of asynchronous puts and deletes confirmed by successful periodic WAL syncs.",
-    "doc": "{{since('dev')}}",
-    "metric_type": "Counter",
-    "label_names": [
-      "path"
-    ],
-    "buckets": [],
-    "pruning": "NonPruning"
-  },
-  {
     "name": "rocks_spool_write_stopped",
     "help": "Set to 1 when the rocksdb instance is currently refusing writes\nat the WriteController layer (memtable count or L0 file count\nreached the stop threshold), 0 otherwise.",
     "doc": "{{since('2026.09.22-a276d4a8')}}\n\nThis reflects rocksdb's own `is-write-stopped` property and\nindicates backpressure rather than a fatal background error.\nHealthy databases under bursty load may briefly report 1 here.\nFor the \"the database is wedged due to a background error\"\nsignal, see `rocks_spool_load_shed_active` instead.",

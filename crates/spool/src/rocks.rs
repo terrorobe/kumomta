@@ -20,7 +20,7 @@ use rocksdb::{
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -270,7 +270,7 @@ pub struct RocksSpool {
     /// Error observations and the gate shared by foreground operations
     /// and the monitor.
     health: Arc<Health>,
-    wal: Arc<OnceLock<Wal>>,
+    wal: Arc<Wal>,
     store_deadline: Duration,
 }
 
@@ -380,8 +380,7 @@ impl RocksSpool {
             return Err(SpoolUnhealthyError.into());
         }
 
-        let wal = self.wal.get();
-        let sync = force_sync || matches!(wal, Some(Wal::OnSave));
+        let sync = force_sync || matches!(&*self.wal, Wal::OnSave);
         let mut opts = WriteOptions::default();
         opts.set_sync(sync);
         opts.set_no_slowdown(true);
@@ -390,7 +389,7 @@ impl RocksSpool {
             apply(&mut batch);
             self.db.write_opt(batch, &opts)?;
             if !sync {
-                if let Some(Wal::Periodic(periodic)) = wal {
+                if let Wal::Periodic(periodic) = &*self.wal {
                     periodic.record_write();
                 }
             }
@@ -440,6 +439,7 @@ impl RocksSpool {
         path: &Path,
         flush: bool,
         params: Option<RocksSpoolParams>,
+        wal_policy: WalSyncPolicy,
         runtime: Handle,
     ) -> anyhow::Result<Self> {
         let mut opts = Options::default();
@@ -526,7 +526,7 @@ impl RocksSpool {
         let health = Arc::new(Health::new(0, policy, format!("{}", path.display())));
         let store_deadline = p.store_deadline;
 
-        let wal = Arc::new(OnceLock::new());
+        let wal = Arc::new(Wal::new(wal_policy, db.clone(), &runtime)?);
         tokio::spawn(metrics_monitor(
             Arc::downgrade(&db),
             Arc::downgrade(&wal),
@@ -637,8 +637,8 @@ impl Spool for RocksSpool {
     }
 
     async fn shutdown(&self) -> anyhow::Result<()> {
-        let wal_result = match self.wal.get() {
-            Some(Wal::Periodic(wal)) => wal.shutdown().await,
+        let wal_result = match &*self.wal {
+            Wal::Periodic(wal) => wal.shutdown().await,
             _ => Ok(()),
         };
         let db = self.db.clone();
@@ -646,15 +646,9 @@ impl Spool for RocksSpool {
         wal_result
     }
 
-    fn configure_wal(&self, policy: WalSyncPolicy) -> anyhow::Result<()> {
-        self.wal
-            .set(Wal::new(policy, self.db.clone(), &self.runtime)?)
-            .map_err(|_| anyhow::anyhow!("WAL policy already configured"))
-    }
-
     fn wal_sync_lag_reason(&self) -> Option<&'static str> {
-        match self.wal.get() {
-            Some(Wal::Periodic(wal)) => wal.reason(),
+        match &*self.wal {
+            Wal::Periodic(wal) => wal.reason(),
             _ => None,
         }
     }
@@ -790,7 +784,13 @@ mod test {
     #[tokio::test]
     async fn rocks_spool() -> anyhow::Result<()> {
         let location = tempfile::tempdir()?;
-        let spool = RocksSpool::new(location.path(), false, None, Handle::current())?;
+        let spool = RocksSpool::new(
+            location.path(),
+            false,
+            None,
+            WalSyncPolicy::System,
+            Handle::current(),
+        )?;
 
         {
             let id1 = SpoolId::new();
@@ -1164,12 +1164,7 @@ static ACTUAL_DELAYED_WRITE_RATE_METRIC: IntGaugeVec(
     );
 }
 
-async fn metrics_monitor(
-    db: Weak<DB>,
-    wal: Weak<OnceLock<Wal>>,
-    health: Weak<Health>,
-    path: String,
-) {
+async fn metrics_monitor(db: Weak<DB>, wal: Weak<Wal>, health: Weak<Health>, path: String) {
     let mem_table_total = MEM_TABLE_TOTAL
         .get_metric_with_label_values(&[path.as_str()])
         .unwrap();
@@ -1207,7 +1202,7 @@ async fn metrics_monitor(
     loop {
         match db.upgrade() {
             Some(db) => {
-                if let Some(Wal::Periodic(wal)) = wal.upgrade().as_deref().and_then(OnceLock::get) {
+                if let Some(Wal::Periodic(wal)) = wal.upgrade().as_deref() {
                     wal.sample_metrics(&path);
                 }
                 match get_memory_usage_stats(Some(&[&db]), None) {

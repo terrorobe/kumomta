@@ -132,18 +132,24 @@ fn resolve_spool_kind(
     );
 }
 
-async fn define_spool(params: DefineSpoolParams) -> anyhow::Result<()> {
-    MonitoredPath {
-        name: format!("{} spool", params.name),
-        path: params.path.clone(),
-        min_free_space: params.min_free_space,
-        min_free_inodes: params.min_free_inodes,
+impl DefineSpoolParams {
+    fn wal_policy(
+        &self,
+        setting: &OnceLock<Option<WalSyncPolicy>>,
+    ) -> anyhow::Result<WalSyncPolicy> {
+        if matches!(self.name.as_str(), "data" | "meta") {
+            // Freeze the default on the first ordinary spool, including in --validate.
+            if let Some(policy) = setting.get_or_init(|| None) {
+                anyhow::ensure!(
+                    matches!(self.kind, Some(SpoolKind::RocksDB)),
+                    "configure_spool_wal requires a RocksDB '{}' spool",
+                    self.name
+                );
+                return Ok(*policy);
+            }
+        }
+        Ok(WalSyncPolicy::System)
     }
-    .register();
-
-    crate::spool::SpoolManager::get()
-        .new_local_disk(params)
-        .await
 }
 
 #[derive(Deserialize)]
@@ -279,19 +285,20 @@ pub fn register(lua: &Lua) -> anyhow::Result<()> {
             let params: ConfigureSpoolWalParams = from_lua_value(lua, params)?;
             SPOOL_WAL
                 .set(Some(params.policy().map_err(any_err)?))
-                .map_err(|_| any_err("configure_spool_wal can only be called once, during init"))
+                .map_err(|_| any_err("configure_spool_wal must be called once, before defining the data or meta spool"))
         })?,
     )?;
     kumo_mod.set(
         "define_spool",
         lua.create_async_function(|lua, params: Value| async move {
-            let params = from_lua_value(&lua, params)?;
+            let params: DefineSpoolParams = from_lua_value(&lua, params)?;
+            let wal_policy = params.wal_policy(&SPOOL_WAL).map_err(any_err)?;
             if config::is_validating() {
                 return Ok(());
             }
 
             spawn("define_spool", async move {
-                if let Err(err) = define_spool(params).await {
+                if let Err(err) = SpoolManager::get().define_spool(params, wal_policy).await {
                     tracing::error!("Error in spool: {err:#}");
                     LifeCycle::request_shutdown(Err(err)).await;
                 }
@@ -369,7 +376,18 @@ impl SpoolManager {
         Ok(())
     }
 
-    pub async fn new_local_disk(&self, params: DefineSpoolParams) -> anyhow::Result<()> {
+    async fn define_spool(
+        &self,
+        params: DefineSpoolParams,
+        wal_policy: WalSyncPolicy,
+    ) -> anyhow::Result<()> {
+        MonitoredPath {
+            name: format!("{} spool", params.name),
+            path: params.path.clone(),
+            min_free_space: params.min_free_space,
+            min_free_inodes: params.min_free_inodes,
+        }
+        .register();
         tracing::debug!(
             "Defining local disk spool '{}' on {}",
             params.name,
@@ -402,6 +420,7 @@ impl SpoolManager {
                             &params.path,
                             params.flush,
                             params.rocks_params,
+                            wal_policy,
                             kumo_server_runtime::get_main_runtime(),
                         )
                         .with_context(|| format!("Opening spool {}", params.name))?,
@@ -829,16 +848,11 @@ impl SpoolManager {
 
             anyhow::ensure!(!named.is_empty(), "No spools have been defined");
 
-            // Apply after init so the policy can be declared before or after either
-            // define_spool call. Neither database is visible to ingress yet.
-            if let Some(policy) = SPOOL_WAL.get_or_init(|| None) {
-                for name in ["data", "meta"] {
-                    named
-                        .get(name)
-                        .with_context(|| format!("configure_spool_wal requires a '{name}' spool"))?
-                        .configure_wal(*policy)
-                        .with_context(|| format!("configuring {name} spool WAL"))?;
-                }
+            if matches!(SPOOL_WAL.get(), Some(Some(_))) {
+                anyhow::ensure!(
+                    named.contains_key("data") && named.contains_key("meta"),
+                    "configure_spool_wal requires both data and meta spools"
+                );
             }
 
             for (name, spool) in named.iter_mut() {
@@ -1022,6 +1036,29 @@ impl SpoolManager {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn ordinary_spools_share_the_policy_selected_before_definition() -> anyhow::Result<()> {
+        let spool = |name, kind| {
+            serde_json::from_value::<DefineSpoolParams>(
+                serde_json::json!({"name": name, "kind": kind, "path": "/unused"}),
+            )
+        };
+        let setting = OnceLock::new();
+        let extra = spool("extra", "LocalDisk")?;
+        assert_eq!(extra.wal_policy(&setting)?, WalSyncPolicy::System);
+        setting.set(Some(WalSyncPolicy::OnSave)).unwrap();
+        assert_eq!(extra.wal_policy(&setting)?, WalSyncPolicy::System);
+        for name in ["data", "meta"] {
+            let ordinary = spool(name, "RocksDB")?;
+            assert_eq!(ordinary.wal_policy(&setting)?, WalSyncPolicy::OnSave);
+            assert!(spool(name, "LocalDisk")?.wal_policy(&setting).is_err());
+            let late = OnceLock::new();
+            assert_eq!(ordinary.wal_policy(&late)?, WalSyncPolicy::System);
+            assert!(late.set(Some(WalSyncPolicy::OnSave)).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn wal_settings_apply_only_to_the_selected_policy() {

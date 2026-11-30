@@ -82,8 +82,20 @@ async fn show_size_stats(label: &str, spool: &dyn Spool) -> anyhow::Result<()> {
 async fn main() -> anyhow::Result<()> {
     let opts = Opt::parse();
 
-    let meta_spool = RocksSpool::new(&opts.meta, false, None, Handle::current())?;
-    let data_spool = RocksSpool::new(&opts.data, false, None, Handle::current())?;
+    let meta_spool = RocksSpool::new(
+        &opts.meta,
+        false,
+        None,
+        Default::default(),
+        Handle::current(),
+    )?;
+    let data_spool = RocksSpool::new(
+        &opts.data,
+        false,
+        None,
+        Default::default(),
+        Handle::current(),
+    )?;
 
     match opts.cmd {
         SubCommand::MetaSize => {

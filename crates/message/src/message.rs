@@ -55,6 +55,8 @@ bitflags::bitflags! {
         /// One background writer owns retries until clean or terminal.
         const PROMOTING = 16;
         const RELEASE_BODY_AFTER_SAVE = 32;
+        /// A tracked message changed since its serialized write began.
+        const CHANGED_DURING_SAVE = 64;
     }
 }
 
@@ -257,8 +259,25 @@ struct MessageInner {
 impl MessageInner {
     fn mark_dirty(&mut self, flag: MessageFlags) {
         self.flags.insert(flag);
-        if let Some(state) = &self.deferred_spool {
-            state.mark_dirty();
+        if self.deferred_spool.is_some() {
+            self.flags.insert(MessageFlags::CHANGED_DURING_SAVE);
+        }
+    }
+
+    fn begin_spool_write(&mut self) -> bool {
+        self.flags.remove(MessageFlags::CHANGED_DURING_SAVE);
+        self.flags.contains(MessageFlags::FORCE_SYNC)
+    }
+
+    fn finish_spool_write(&mut self, data_written: bool, meta_written: bool) {
+        if self.flags.contains(MessageFlags::CHANGED_DURING_SAVE) {
+            return;
+        }
+        if data_written {
+            self.flags.remove(MessageFlags::DATA_DIRTY);
+        }
+        if meta_written {
+            self.flags.remove(MessageFlags::META_DIRTY);
         }
     }
 
@@ -719,11 +738,10 @@ impl Message {
     pub fn set_force_sync(&self, force: bool) {
         let mut inner = self.msg_and_id.inner.lock();
         if force && !inner.flags.contains(MessageFlags::FORCE_SYNC) {
-            if let Some(state) = &inner.deferred_spool {
-                state.mark_dirty();
-            }
+            inner.mark_dirty(MessageFlags::FORCE_SYNC);
+        } else if !force {
+            inner.flags.remove(MessageFlags::FORCE_SYNC);
         }
-        inner.flags.set(MessageFlags::FORCE_SYNC, force);
     }
 
     pub fn needs_save(&self) -> bool {
@@ -840,13 +858,7 @@ impl Message {
         data_spool: &(dyn Spool + Send + Sync),
         deadline: Option<Instant>,
     ) -> anyhow::Result<()> {
-        let (force_sync, revision) = {
-            let inner = self.msg_and_id.inner.lock();
-            (
-                inner.flags.contains(MessageFlags::FORCE_SYNC),
-                inner.deferred_spool.as_ref().map(|s| s.revision()),
-            )
-        };
+        let force_sync = self.msg_and_id.inner.lock().begin_spool_write();
 
         let data_fut: futures::future::BoxFuture<'_, anyhow::Result<bool>> =
             if let Some(data) = self.get_data_if_dirty() {
@@ -881,17 +893,10 @@ impl Message {
         // must still record the partial success: the caller may
         // unwind by removing from both spools, and the remove on a
         // spool that did not receive the data is harmless.
-        {
-            let mut inner = self.msg_and_id.inner.lock();
-            if revision == inner.deferred_spool.as_ref().map(|s| s.revision()) {
-                if matches!(data_res, Ok(true)) {
-                    inner.flags.remove(MessageFlags::DATA_DIRTY);
-                }
-                if matches!(meta_res, Ok(true)) {
-                    inner.flags.remove(MessageFlags::META_DIRTY);
-                }
-            }
-        }
+        self.msg_and_id
+            .inner
+            .lock()
+            .finish_spool_write(matches!(data_res, Ok(true)), matches!(meta_res, Ok(true)));
 
         // Propagate spool errors so callers (notably the SMTP
         // ingress path and load-shedding-aware code) can react
@@ -930,18 +935,6 @@ impl Message {
 
     pub fn id(&self) -> &SpoolId {
         &self.msg_and_id.id
-    }
-
-    /// Save the data+meta if needed, then release both
-    pub async fn save_and_shrink(&self) -> anyhow::Result<bool> {
-        self.save(None).await?;
-        self.shrink()
-    }
-
-    /// Save the data+meta if needed, then release just the data
-    pub async fn save_and_shrink_data(&self) -> anyhow::Result<bool> {
-        self.save(None).await?;
-        self.shrink_data()
     }
 
     pub fn shrink_data(&self) -> anyhow::Result<bool> {
@@ -2343,6 +2336,26 @@ pub(crate) mod test {
         lua.load("assert(msg:get_meta('test') == nil)")
             .exec()
             .unwrap();
+    }
+
+    #[test]
+    fn changes_during_tracked_write_require_another_save() {
+        let msg = new_msg_body("old body");
+        msg.enable_age_limited_spooling();
+        let inner = &msg.msg_and_id.inner;
+        assert!(!inner.lock().begin_spool_write());
+        msg.assign_data(b"new body".to_vec());
+        inner.lock().finish_spool_write(true, true);
+        assert!(msg.get_data_if_dirty().is_some());
+
+        assert!(!inner.lock().begin_spool_write());
+        msg.set_force_sync(true);
+        inner.lock().finish_spool_write(true, true);
+        assert!(msg.needs_save());
+
+        assert!(inner.lock().begin_spool_write());
+        inner.lock().finish_spool_write(true, true);
+        assert!(!msg.needs_save());
     }
 
     #[tokio::test]

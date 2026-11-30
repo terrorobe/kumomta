@@ -112,38 +112,28 @@ struct Tracker {
     dirty: Notify,
 }
 
-struct Generation {
-    oldest: Instant,
-    writes: u64,
-}
-
 #[derive(Default)]
 struct Generations {
-    pending: Option<Generation>,
-    syncing: Option<Generation>,
+    // Oldest write in each group; writes during sync form the next group.
+    pending: Option<Instant>,
+    syncing: Option<Instant>,
     failed: bool,
 }
 
 impl Generations {
     /// Wake the worker when the first unsynced write enters a generation.
     fn record_write(&mut self, now: Instant) -> bool {
-        if let Some(g) = &mut self.pending {
-            g.writes += 1;
-            false
-        } else {
-            self.pending = Some(Generation {
-                oldest: now,
-                writes: 1,
-            });
-            true
+        if self.pending.is_some() {
+            return false;
         }
+        self.pending = Some(now);
+        true
     }
 
     fn age(&self) -> Duration {
         self.syncing
-            .as_ref()
-            .or(self.pending.as_ref())
-            .map_or(Duration::ZERO, |g| g.oldest.elapsed())
+            .or(self.pending)
+            .map_or(Duration::ZERO, |oldest| oldest.elapsed())
     }
 
     fn reason(&self, max_lag: Option<Duration>) -> Option<&'static str> {
@@ -165,17 +155,11 @@ impl Generations {
         self.syncing.is_some()
     }
 
-    fn finish_sync(&mut self, success: bool) -> u64 {
-        let mut syncing = self.syncing.take().expect("begin_sync with pending writes");
+    fn finish_sync(&mut self, success: bool) {
+        let oldest = self.syncing.take().expect("begin_sync with pending writes");
         self.failed = !success;
-        if success {
-            syncing.writes
-        } else {
-            if let Some(newer) = self.pending.take() {
-                syncing.writes += newer.writes;
-            }
-            self.pending = Some(syncing);
-            0
+        if !success {
+            self.pending = Some(oldest);
         }
     }
 }
@@ -184,11 +168,11 @@ async fn wait_until_due(tracker: &Tracker, interval: Duration) {
     loop {
         let delay = {
             let state = tracker.state.lock();
-            state.pending.as_ref().map(|g| {
+            state.pending.map(|oldest| {
                 if state.failed {
                     interval // Retry at most once per interval, keeping original pending age.
                 } else {
-                    interval.saturating_sub(g.oldest.elapsed())
+                    interval.saturating_sub(oldest.elapsed())
                 }
             })
         };
@@ -209,7 +193,6 @@ async fn run(
 ) -> anyhow::Result<()> {
     let successes = SYNCS.with_label_values(&[path.as_str(), "success"]);
     let failures = SYNCS.with_label_values(&[path.as_str(), "failure"]);
-    let covered = WRITES_SYNCED.with_label_values(&[path.as_str()]);
     loop {
         let stopping = tokio::select! {
             biased;
@@ -222,14 +205,15 @@ async fn run(
                 .await
                 .context("joining RocksDB WAL sync")
                 .and_then(|r| r);
-            let (was_failing, count) = {
+            let was_failing = {
                 let mut state = tracker.state.lock();
-                (state.failed, state.finish_sync(result.is_ok()))
+                let was_failing = state.failed;
+                state.finish_sync(result.is_ok());
+                was_failing
             };
             match &result {
                 Ok(()) => {
                     successes.inc();
-                    covered.inc_by(count);
                     if was_failing {
                         tracing::info!(
                             "periodic WAL sync at {path} succeeded after earlier failure"
@@ -257,12 +241,6 @@ declare_metric! {
     ///
     /// {{since('dev')}}
     static SYNCS: IntCounterVec("rocks_spool_wal_syncs_total", &["path", "result"]);
-}
-declare_metric! {
-    /// Number of asynchronous puts and deletes confirmed by successful periodic WAL syncs.
-    ///
-    /// {{since('dev')}}
-    static WRITES_SYNCED: IntCounterVec("rocks_spool_wal_writes_synced_total", &["path"]);
 }
 declare_metric! {
     /// Sampled age in milliseconds of the oldest write still awaiting periodic WAL sync, or zero when clean.
@@ -294,11 +272,11 @@ mod test {
         assert!(state.reason(limit).is_some());
         let racing = Instant::now();
         state.record_write(racing);
-        assert_eq!(state.finish_sync(true), 2);
-        assert_eq!(state.pending.as_ref().unwrap().oldest, racing);
+        state.finish_sync(true);
+        assert_eq!(state.pending, Some(racing));
         assert_eq!(state.reason(limit), None);
         assert!(state.begin_sync());
-        assert_eq!(state.finish_sync(true), 1);
+        state.finish_sync(true);
         assert!(!state.begin_sync());
         assert_eq!(state.age(), Duration::ZERO);
     }
@@ -310,12 +288,12 @@ mod test {
         state.record_write(first);
         assert!(state.begin_sync());
         state.record_write(Instant::now());
-        assert_eq!(state.finish_sync(false), 0);
-        assert_eq!(state.pending.as_ref().unwrap().oldest, first);
+        state.finish_sync(false);
+        assert_eq!(state.pending, Some(first));
         assert!(state.reason(None).is_some());
         assert!(state.begin_sync());
         assert!(state.reason(None).is_some());
-        assert_eq!(state.finish_sync(true), 2);
+        state.finish_sync(true);
         assert_eq!(state.reason(None), None);
     }
 
@@ -363,8 +341,7 @@ mod test {
 
         for (policy, expected_syncs) in [(WalSyncPolicy::System, 1), (WalSyncPolicy::OnSave, 3)] {
             let dir = tempfile::tempdir()?;
-            let spool = RocksSpool::new(dir.path(), false, None, Handle::current())?;
-            spool.configure_wal(policy)?;
+            let spool = RocksSpool::new(dir.path(), false, None, policy, Handle::current())?;
             let id = SpoolId::new();
             let data = Arc::new(vec![42].into_boxed_slice());
             spool.store(id, data.clone(), false, None).await?;
@@ -393,13 +370,12 @@ mod test {
         use crate::{Spool, SpoolId};
 
         let dir = tempfile::tempdir()?;
-        let spool = RocksSpool::new(dir.path(), false, None, Handle::current())?;
-        spool.configure_wal(WalSyncPolicy::Periodic {
+        let policy = WalSyncPolicy::Periodic {
             interval: Duration::from_millis(10),
             max_lag: None,
-        })?;
+        };
+        let spool = RocksSpool::new(dir.path(), false, None, policy, Handle::current())?;
         let path = dir.path().to_str().unwrap();
-        let covered = WRITES_SYNCED.with_label_values(&[path]);
         let successes = SYNCS.with_label_values(&[path, "success"]);
         let id = SpoolId::new();
         // No awaits yield in the uncontended store/remove fast paths. On the
@@ -407,19 +383,22 @@ mod test {
         let data = Arc::new(vec![42].into_boxed_slice());
         spool.store(id, data.clone(), false, None).await?;
         // The forced write is durable itself; it must not clear a pending group.
-        spool.store(id, data, true, None).await?;
+        spool.store(id, data.clone(), true, None).await?;
         spool.remove(id).await?;
         tokio::time::timeout(Duration::from_secs(5), async {
-            while covered.get() == 0 {
+            while successes.get() == 0 {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
         .await?;
-        // A clean shutdown and idle intervals must not issue extra WAL syncs.
+        // Neither idle intervals nor a forced write on a clean DB need another sync.
+        spool.store(id, data, true, None).await?;
         tokio::time::sleep(Duration::from_millis(25)).await;
-        spool.shutdown().await?;
         assert_eq!(successes.get(), 1);
-        assert_eq!(covered.get(), 2);
+        // A delete on its own dirties the WAL; shutdown must cover it.
+        spool.remove(id).await?;
+        spool.shutdown().await?;
+        assert_eq!(successes.get(), 2);
         Ok(())
     }
 }

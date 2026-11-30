@@ -1,6 +1,5 @@
 //! Serialize spool writes and terminal cleanup for age-limited deferred messages.
 use std::future::Future;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex};
 
@@ -25,7 +24,6 @@ pub(crate) struct DeferredSpool {
     // Set before starting either write: a failed save can leave a partial pair.
     touched: Mutex<bool>,
     pub(crate) terminal: watch::Sender<bool>,
-    revision: AtomicU64,
 }
 
 impl Default for DeferredSpool {
@@ -33,20 +31,11 @@ impl Default for DeferredSpool {
         Self {
             touched: Mutex::default(),
             terminal: watch::Sender::new(false),
-            revision: AtomicU64::default(),
         }
     }
 }
 
 impl DeferredSpool {
-    pub(crate) fn mark_dirty(&self) {
-        self.revision.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub(crate) fn revision(&self) -> u64 {
-        self.revision.load(Ordering::Relaxed)
-    }
-
     pub(crate) async fn save(
         self: Arc<Self>,
         write: impl Future<Output = anyhow::Result<()>> + Send + 'static,
