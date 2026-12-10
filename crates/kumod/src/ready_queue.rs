@@ -18,6 +18,7 @@ use crate::queue::{
 };
 use crate::smtp_dispatcher::{resolve_smtp_mx, SmtpDispatcher, Transaction};
 use crate::smtp_server::DeferredSmtpInjectionDispatcher;
+use crate::smtp_telemetry;
 use crate::spool::SpoolManager;
 use crate::xfer::XferDispatcher;
 use anyhow::Context;
@@ -38,7 +39,7 @@ use kumo_server_memory::{
 };
 use kumo_server_runtime::{get_named_runtime, spawn, Runtime};
 use mailexchanger::MailExchanger;
-use message::message::{MessageList, QueueNameComponents};
+use message::message::{MessageList, QueueNameComponents, QueueWaitStart};
 use message::Message;
 use parking_lot::FairMutex;
 use rfc5321::{EnhancedStatusCode, Response};
@@ -138,6 +139,7 @@ impl FifoReservation {
     pub fn redeem(mut self, message: Message) {
         self.redeemed = true;
         let mut list = self.fifo.list.lock();
+        self.fifo.note_admission(&message);
         list.push_back(message);
         self.fifo.num_reserved.fetch_sub(1, Ordering::Relaxed);
     }
@@ -149,16 +151,28 @@ pub struct Fifo {
     capacity: AtomicUsize,
     num_reserved: AtomicUsize,
     closed: AtomicBool,
+    is_smtp: bool,
 }
 
 impl Fifo {
-    pub fn new(capacity: usize, count: ReadyCountBundle) -> Self {
+    pub fn new(capacity: usize, count: ReadyCountBundle, is_smtp: bool) -> Self {
         Self {
             count,
             list: FairMutex::new(MessageList::new()),
             capacity: AtomicUsize::new(capacity),
             num_reserved: AtomicUsize::new(0),
             closed: AtomicBool::new(false),
+            is_smtp,
+        }
+    }
+
+    fn tracking_queue_wait(&self) -> bool {
+        self.is_smtp && smtp_telemetry::enabled()
+    }
+
+    fn note_admission(&self, msg: &Message) {
+        if self.tracking_queue_wait() {
+            msg.enter_ready_queue(Instant::now());
         }
     }
 
@@ -190,6 +204,7 @@ impl Fifo {
             {
                 return Err(msg);
             }
+            self.note_admission(&msg);
             list.push_back(msg);
         }
         // Increment the count after we've dropped the mutexguard on the list
@@ -198,15 +213,24 @@ impl Fifo {
     }
 
     #[must_use]
-    pub fn pop(&self) -> Option<Message> {
-        let msg = self.list.lock().pop_front()?;
+    pub fn pop(&self) -> Option<(Message, Option<Instant>)> {
+        let mut list = self.list.lock();
+        let msg = list.pop_front()?;
+        let pickup = self.tracking_queue_wait().then(Instant::now);
+        drop(list);
         self.count.dec();
-        Some(msg)
+        Some((msg, pickup))
     }
 
     #[must_use]
     pub fn take_list(&self) -> MessageList {
-        let messages = self.list.lock().take();
+        let mut list = self.list.lock();
+        let messages = list.take();
+        let removed = self.tracking_queue_wait().then(Instant::now);
+        drop(list);
+        if let Some(removed) = removed {
+            messages.leave_ready_queue(removed);
+        }
         self.count.sub(messages.len());
         messages
     }
@@ -231,6 +255,9 @@ impl Fifo {
         while reserved + list.len() > capacity {
             match list.pop_back() {
                 Some(msg) => {
+                    if self.tracking_queue_wait() {
+                        msg.leave_ready_queue(Instant::now());
+                    }
                     excess.push_back(msg);
                 }
                 None => {
@@ -449,13 +476,14 @@ impl ReadyQueueManager {
                     .map(|m| m.site_name.as_str())
                     .unwrap_or(queue_name),
             );
+            let protocol = queue_config.borrow().protocol.clone();
             let ready = Arc::new(Fifo::new(
                 path_config.max_ready,
                 metrics.ready_count.clone(),
+                matches!(protocol, DeliveryProto::Smtp { .. }),
             ));
             let notify_dispatcher = Arc::new(Notify::new());
             let next_config_refresh = Instant::now() + path_config.refresh_interval;
-            let protocol = queue_config.borrow().protocol.clone();
 
             Arc::new(ReadyQueue {
                 name: name.clone(),
@@ -2073,6 +2101,10 @@ impl Dispatcher {
 
             match result {
                 Err(err) => {
+                    let failed_at = dispatcher
+                        .ready
+                        .tracking_queue_wait()
+                        .then(QueueWaitStart::now);
                     connection_failure_classifications.push(ConnectionFailureKind::classify(&err));
                     connection_failures.push(format!("{err:#}"));
                     if !queue_dispatcher
@@ -2099,6 +2131,9 @@ impl Dispatcher {
                         };
 
                         for msg in dispatcher.msgs.drain(..) {
+                            if let Some(start) = failed_at {
+                                msg.start_queue_wait(start);
+                            }
                             let response = Response {
                                 code: 400,
                                 enhanced_code: None,
@@ -2194,8 +2229,15 @@ impl Dispatcher {
             let result = dispatcher.deliver_message(&mut *queue_dispatcher).await;
             let smtp_transaction = dispatcher.smtp_transaction.take();
             if let Err(err) = result {
+                let failed_at = dispatcher
+                    .ready
+                    .tracking_queue_wait()
+                    .then(QueueWaitStart::now);
                 tracing::debug!("deliver_message: {err:#}");
                 for msg in dispatcher.msgs.drain(..) {
+                    if let Some(start) = failed_at {
+                        msg.start_queue_wait(start);
+                    }
                     let response = Response {
                         code: 400,
                         enhanced_code: None,
@@ -2553,7 +2595,7 @@ impl Dispatcher {
             return true;
         }
         while self.msgs.len() < queue_dispatcher.max_batch_size() {
-            if let Some(msg) = self.ready.pop() {
+            if let Some((msg, pickup)) = self.ready.pop() {
                 if let Ok(queue_name) = msg.get_queue_name().await {
                     if let Some(entry) = AdminBounceEntry::cached_get_for_queue_name(
                         &queue_name,
@@ -2564,6 +2606,9 @@ impl Dispatcher {
                         continue;
                     }
                     if let Some(suspend) = AdminSuspendEntry::get_for_queue_name(&queue_name) {
+                        if let Some(now) = pickup {
+                            msg.leave_ready_queue(now);
+                        }
                         let response = rfc5321::Response {
                             code: 451,
                             enhanced_code: Some(rfc5321::EnhancedStatusCode {
@@ -2606,6 +2651,9 @@ impl Dispatcher {
                         .ok();
                         continue;
                     }
+                }
+                if let Some(now) = pickup {
+                    smtp_telemetry::queue_pickup(msg.record_queue_pickup(now));
                 }
                 self.msgs.push(msg);
             } else {

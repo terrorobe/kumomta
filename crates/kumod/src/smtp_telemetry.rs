@@ -4,6 +4,7 @@
 use anyhow::ensure;
 use config::{any_err, declare_event, get_or_create_module, SerdeWrappedValue};
 use kumo_prometheus::declare_metric;
+use message::message::{QueuePickup, QueueWaitStart};
 use mlua::{Lua, Value};
 use rfc5321::{EnhancedStatusCode, Response, SmtpStage};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,10 @@ const MAX_CLASSIFIER_INPUT: usize = 1024;
 const SECONDS: &[f64] = &[
     0.001, 0.01, 0.05, 0.1, 0.25, 1., 2., 5., 15., 60., 300., 600.,
 ];
+const QUEUE_SECONDS: &[f64] = &[
+    1., 5., 15., 30., 60., 120., 300., 600., 1200., 3600., 7200., 14400., 28800., 43200., 86400.,
+    172800.,
+];
 const ATTEMPTS: &[f64] = &[1., 2., 3., 4., 8., 16., 32., 64.];
 // A strictly positive first boundary counts zero-use connections even in
 // distribution exporters that discard zero-width buckets.
@@ -30,6 +35,14 @@ const GROUP_OUTCOME: &[&str] = &["destination_relay_group", "outcome"];
 
 // These are classic histograms: bucket limits are fixed, count-valued samples
 // are not labels, and counts (including zero) and elapsed seconds are not clipped.
+declare_metric! {
+/// Seconds spent waiting for outbound SMTP worker pickup, per message attempt.
+static QUEUE_WAIT: HistogramVec("smtp_client_queue_wait_duration_seconds", &["measure"], QUEUE_SECONDS.to_vec());
+}
+declare_metric! {
+/// Outbound SMTP pickups without a complete in-process queue wait history.
+static INCOMPLETE_PICKUPS: IntCounter("smtp_client_queue_wait_incomplete_total");
+}
 declare_metric! {
 /// Seconds from the first TCP attempt until the plan is ready or exhausted.
 static SETUP: HistogramVec("smtp_client_setup_duration_seconds", GROUP_OUTCOME, SECONDS.to_vec());
@@ -231,6 +244,34 @@ impl Policy {
 
 pub fn enabled() -> bool {
     POLICY.get().is_some()
+}
+
+pub fn queue_wait_start() -> Option<QueueWaitStart> {
+    enabled().then(QueueWaitStart::now)
+}
+
+pub fn queue_pickup(pickup: QueuePickup) {
+    match pickup {
+        QueuePickup::Complete {
+            scheduled_intended,
+            scheduled_extra,
+            ready,
+            total,
+        } => {
+            for (measure, duration) in [
+                ("scheduled_intended", scheduled_intended),
+                ("scheduled_extra", scheduled_extra),
+                ("ready", ready),
+                ("total", total),
+            ] {
+                QUEUE_WAIT
+                    .with_label_values(&[measure])
+                    .observe(duration.as_secs_f64());
+            }
+        }
+        QueuePickup::Incomplete => INCOMPLETE_PICKUPS.inc(),
+        QueuePickup::AlreadyRecorded => {}
+    }
 }
 
 pub fn provider(host: &str) -> String {

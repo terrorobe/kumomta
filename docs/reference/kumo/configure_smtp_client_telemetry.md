@@ -22,4 +22,13 @@ At most 32 provider groups, 128 hostname rules in total, and 16 reason labels ar
 
 The `smtp_client_` counters and histograms appear at the [metrics endpoint](../http/kumod/metrics_get.md) as observations occur. Duration histograms use seconds. Attempts and transactions per connection are histogram values, not labels. Each classic histogram exports one series per finite bucket, plus `+Inf`, sum and count.
 
+`smtp_client_queue_wait_duration_seconds` measures a message attempt from entry into outbound SMTP queue processing, or from the preceding failed delivery attempt, until a worker picks up the message. Pickup precedes the connection attempt, so a later setup failure still has a queue-wait observation. Its only label, `measure`, has four values:
+
+* `scheduled_intended`: time budgeted until the original due time, including retry policy and jitter. Immediate eligibility contributes zero; an early admission stops the intended wait.
+* `scheduled_extra`: the remaining time outside the ready FIFO, including local throttle delays.
+* `ready`: time in the ready FIFO, summed across successful admissions. Reserving a slot does not start this clock.
+* `total`: the sum of those three intervals. The largest finite bucket is 48 hours; longer waits are not clipped.
+
+Timing is in memory only. An outbound pickup without a complete history (for example, after loading a message from spool on restart) increments `smtp_client_queue_wait_incomplete_total` instead of adding partial or zero samples. A subsequent failed delivery can start a fully observable retry.
+
 Every successfully parsed 400–599 reply from the peer increments [smtp_client_peer_refusals_total](../metrics/kumod/smtp_client_peer_refusals_total.md) once, including secondary replies in a transaction. Replies with the same `destination_relay_group`, `smtp_code` and `reason` share one counter, even when their enhanced status codes differ. The [logged peer reply](../log_record.md#outbound-smtp-disposition-fields) preserves the enhanced status code if supplied. Reply text and addresses are never labels. Locally assigned status codes, including those for timeouts, do not count as peer replies.

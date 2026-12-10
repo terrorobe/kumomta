@@ -1465,6 +1465,7 @@ impl QueueDispatcher for SmtpDispatcher {
             }
         };
 
+        let attempt_finished = crate::smtp_telemetry::queue_wait_start();
         let mut result_per_rcpt = vec![];
         let mut rewrite_eligible = false;
         let mut break_connection = false;
@@ -1780,6 +1781,9 @@ impl QueueDispatcher for SmtpDispatcher {
                 return Ok(());
             }
 
+            if let Some(start) = attempt_finished {
+                msg.start_queue_wait(start);
+            }
             spawn(
                 "requeue message",
                 QueueManager::requeue_message(

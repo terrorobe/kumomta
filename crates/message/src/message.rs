@@ -51,6 +51,7 @@ bitflags::bitflags! {
         const SCHEDULED = 4;
         /// true if high durability writes should always be used
         const FORCE_SYNC = 8;
+        const QUEUE_WAIT_RECORDED = 16;
     }
 }
 
@@ -246,7 +247,61 @@ struct MessageInner {
     flags: MessageFlags,
     num_attempts: u16,
     due: Option<DateTime<Utc>>,
+    queue_wait: Option<Box<QueueWait>>,
     _live: MessageGuard,
+}
+
+/// Pair the scheduling clock with a monotonic origin. Only the original due
+/// time uses wall time; subsequent throttle changes and clock steps do not.
+#[derive(Clone, Copy, Debug)]
+pub struct QueueWaitStart {
+    instant: Instant,
+    utc: DateTime<Utc>,
+}
+
+impl QueueWaitStart {
+    pub fn now() -> Self {
+        Self {
+            instant: Instant::now(),
+            utc: Utc::now(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum QueuePhase {
+    AwaitingDue(DateTime<Utc>),
+    Scheduled,
+    Ready(Instant),
+}
+
+#[derive(Debug)]
+struct QueueWait {
+    start: Instant,
+    intended: Duration,
+    phase: QueuePhase,
+    ready: Duration,
+}
+
+impl QueueWait {
+    fn leave_ready(&mut self, now: Instant) {
+        if let QueuePhase::Ready(admitted) = self.phase {
+            self.ready += now.duration_since(admitted);
+            self.phase = QueuePhase::Scheduled;
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum QueuePickup {
+    Complete {
+        scheduled_intended: Duration,
+        scheduled_extra: Duration,
+        ready: Duration,
+        total: Duration,
+    },
+    Incomplete,
+    AlreadyRecorded,
 }
 
 impl MessageInner {
@@ -383,6 +438,14 @@ impl MessageList {
             self.push_back(msg)
         }
     }
+
+    pub fn leave_ready_queue(&self, now: Instant) {
+        for msg in self.list.iter() {
+            if let Some(wait) = &mut msg.inner.lock().queue_wait {
+                wait.leave_ready(now);
+            }
+        }
+    }
 }
 
 impl IntoIterator for MessageList {
@@ -477,6 +540,7 @@ impl Message {
                     flags: MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
+                    queue_wait: None,
                     _live: MessageGuard::new(),
                 }),
                 link: LinkedListAtomicLink::default(),
@@ -511,6 +575,7 @@ impl Message {
                     flags,
                     num_attempts: 0,
                     due: None,
+                    queue_wait: None,
                     _live: MessageGuard::new(),
                 }),
                 link: LinkedListAtomicLink::default(),
@@ -534,6 +599,7 @@ impl Message {
                     flags: flags | MessageFlags::META_DIRTY | MessageFlags::DATA_DIRTY,
                     num_attempts: 0,
                     due: None,
+                    queue_wait: None,
                     _live: MessageGuard::new(),
                 }),
                 link: LinkedListAtomicLink::default(),
@@ -594,6 +660,67 @@ impl Message {
     pub fn get_due(&self) -> Option<DateTime<Utc>> {
         let inner = self.msg_and_id.inner.lock();
         inner.due
+    }
+
+    pub fn start_queue_wait(&self, start: QueueWaitStart) {
+        let mut inner = self.msg_and_id.inner.lock();
+        inner.queue_wait = Some(Box::new(QueueWait {
+            start: start.instant,
+            intended: Duration::ZERO,
+            phase: QueuePhase::AwaitingDue(start.utc),
+            ready: Duration::ZERO,
+        }));
+        inner.flags.remove(MessageFlags::QUEUE_WAIT_RECORDED);
+    }
+
+    pub fn snapshot_queue_due(&self) {
+        let mut inner = self.msg_and_id.inner.lock();
+        let due = inner.due;
+        if let Some(wait) = &mut inner.queue_wait {
+            if let QueuePhase::AwaitingDue(start) = wait.phase {
+                wait.intended = due
+                    .and_then(|due| (due - start).to_std().ok())
+                    .unwrap_or_default();
+                wait.phase = QueuePhase::Scheduled;
+            }
+        }
+    }
+
+    pub fn enter_ready_queue(&self, now: Instant) {
+        if let Some(wait) = &mut self.msg_and_id.inner.lock().queue_wait {
+            if matches!(wait.phase, QueuePhase::Scheduled) {
+                // An administrative flush can admit the message before its due time.
+                wait.intended = wait.intended.min(now.duration_since(wait.start));
+                wait.phase = QueuePhase::Ready(now);
+            }
+        }
+    }
+
+    pub fn leave_ready_queue(&self, now: Instant) {
+        if let Some(wait) = &mut self.msg_and_id.inner.lock().queue_wait {
+            wait.leave_ready(now);
+        }
+    }
+
+    pub fn record_queue_pickup(&self, now: Instant) -> QueuePickup {
+        let mut inner = self.msg_and_id.inner.lock();
+        if inner.flags.contains(MessageFlags::QUEUE_WAIT_RECORDED) {
+            return QueuePickup::AlreadyRecorded;
+        }
+        inner.flags.insert(MessageFlags::QUEUE_WAIT_RECORDED);
+        match inner.queue_wait.take() {
+            Some(mut wait) if matches!(wait.phase, QueuePhase::Ready(_)) => {
+                wait.leave_ready(now);
+                let total = now.duration_since(wait.start);
+                QueuePickup::Complete {
+                    scheduled_intended: wait.intended,
+                    scheduled_extra: total.saturating_sub(wait.ready + wait.intended),
+                    ready: wait.ready,
+                    total,
+                }
+            }
+            _ => QueuePickup::Incomplete,
+        }
     }
 
     pub async fn delay_with_jitter(&self, limit: i64) -> anyhow::Result<Option<DateTime<Utc>>> {
@@ -2978,11 +3105,105 @@ Body\r
         k9::assert_equal!(msg.get_due(), None);
     }
 
+    #[tokio::test]
+    async fn queue_wait_retry_keeps_original_due() -> anyhow::Result<()> {
+        let msg = new_msg_body("");
+        let start = QueueWaitStart {
+            instant: Instant::now(),
+            utc: "2026-01-01T12:00:00Z".parse()?,
+        };
+        let at = |s| start.instant + Duration::from_secs(s);
+        msg.start_queue_wait(start);
+        msg.set_due(Some(start.utc + chrono::Duration::minutes(10)))
+            .await?;
+        msg.snapshot_queue_due();
+        // A local throttle pushes admission out another minute.
+        msg.set_due(Some(start.utc + chrono::Duration::minutes(11)))
+            .await?;
+        msg.snapshot_queue_due();
+        msg.enter_ready_queue(at(660));
+        assert_eq!(
+            msg.record_queue_pickup(at(780)),
+            QueuePickup::Complete {
+                scheduled_intended: Duration::from_secs(600),
+                scheduled_extra: Duration::from_secs(60),
+                ready: Duration::from_secs(120),
+                total: Duration::from_secs(780),
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queue_wait_immediate_with_ready_requeue() {
+        let msg = new_msg_body("");
+        let start = QueueWaitStart::now();
+        let at = |s| start.instant + Duration::from_secs(s);
+        msg.start_queue_wait(start);
+        msg.snapshot_queue_due();
+        msg.enter_ready_queue(at(2));
+        let mut drained = MessageList::new();
+        drained.push_back(msg.clone());
+        drained.leave_ready_queue(at(7));
+        msg.snapshot_queue_due();
+        msg.enter_ready_queue(at(10));
+        assert_eq!(
+            msg.record_queue_pickup(at(14)),
+            QueuePickup::Complete {
+                scheduled_intended: Duration::ZERO,
+                scheduled_extra: Duration::from_secs(5),
+                ready: Duration::from_secs(9),
+                total: Duration::from_secs(14),
+            }
+        );
+        msg.enter_ready_queue(at(15));
+        assert_eq!(
+            msg.record_queue_pickup(at(16)),
+            QueuePickup::AlreadyRecorded
+        );
+    }
+
+    #[test]
+    fn queue_wait_spool_recovery_then_retry() -> anyhow::Result<()> {
+        let msg = new_msg_body("");
+        msg.start_queue_wait(QueueWaitStart::now());
+        msg.snapshot_queue_due();
+        let metadata = serde_json::to_vec(&msg.get_meta_if_dirty().unwrap())?;
+        let recovered = Message::new_from_spool(*msg.id(), metadata)?;
+        let retry = QueueWaitStart::now();
+        recovered.snapshot_queue_due();
+        recovered.enter_ready_queue(retry.instant);
+        assert_eq!(
+            recovered.record_queue_pickup(retry.instant),
+            QueuePickup::Incomplete
+        );
+        assert_eq!(
+            recovered.record_queue_pickup(retry.instant),
+            QueuePickup::AlreadyRecorded
+        );
+
+        recovered.start_queue_wait(retry);
+        recovered.snapshot_queue_due();
+        recovered.enter_ready_queue(retry.instant);
+        let ready = Duration::from_secs(3);
+        assert_eq!(
+            recovered.record_queue_pickup(retry.instant + ready),
+            QueuePickup::Complete {
+                scheduled_intended: Duration::ZERO,
+                scheduled_extra: Duration::ZERO,
+                ready,
+                total: ready,
+            }
+        );
+        Ok(())
+    }
+
     #[cfg(all(test, target_pointer_width = "64"))]
     #[test]
     fn sizes() {
         assert_eq!(std::mem::size_of::<Message>(), 8);
-        assert_eq!(std::mem::size_of::<MessageInner>(), 32);
-        assert_eq!(std::mem::size_of::<MessageWithId>(), 72);
+        assert_eq!(std::mem::size_of::<MessageInner>(), 40);
+        assert_eq!(std::mem::size_of::<MessageWithId>(), 80);
+        assert!(std::mem::size_of::<QueueWait>() <= 72);
     }
 }

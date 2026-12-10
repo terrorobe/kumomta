@@ -1618,6 +1618,11 @@ impl Queue {
     ) -> anyhow::Result<()> {
         *self.last_change.lock() = Instant::now();
 
+        if crate::smtp_telemetry::enabled() {
+            // Retry policy, scheduling restrictions and jitter have run. Snapshot
+            // once; later throttle or ready-queue reinsertions are not new attempts.
+            msg.snapshot_queue_due();
+        }
         tracing::trace!("insert msg {}", msg.id());
         if let Some(b) = AdminBounceEntry::get_for_queue_name(&self.name) {
             let id = *msg.id();

@@ -1,5 +1,5 @@
 use super::broken_first_choice_mx::deliver_via_backup;
-use crate::kumod::{DaemonWithMaildir, DaemonWithMaildirOptions, MailGenParams};
+use crate::kumod::{DaemonWithMaildir, DaemonWithMaildirOptions, KumoArgs, MailGenParams};
 use anyhow::Context;
 use kumo_api_client::Metric;
 use kumo_log_types::smtp::SmtpDispositionFields;
@@ -61,6 +61,7 @@ async fn mx_failover() -> anyhow::Result<()> {
     let samples = BTreeMap::from_iter(samples);
     assert_eq!(samples["setup_first_candidate_total"], 1.0);
     assert_eq!(samples["plan_attempts"], 2.0);
+    assert_immediate_queue_pickup(&daemon).await?;
     daemon.stop_both().await?;
 
     // The failed endpoint gets a connection record; the clean backup appears only in Delivery.
@@ -146,6 +147,22 @@ async fn metric_samples<T>(
         .await
 }
 
+async fn assert_immediate_queue_pickup(daemon: &DaemonWithMaildir) -> anyhow::Result<()> {
+    let sums = metric_samples(daemon, "smtp_client_queue_wait_duration_seconds", |m| {
+        let h = m.as_histogram();
+        assert_eq!(m.labels().len(), 1);
+        assert_eq!(h.count, 1.0);
+        assert!(h.bucket.iter().any(|&(le, _)| le == 172800.0));
+        (m.labels()["measure"].to_string(), h.sum)
+    })
+    .await?;
+    let sums = BTreeMap::from_iter(sums);
+    assert_eq!(sums.len(), 4);
+    assert_eq!(sums["scheduled_intended"], 0.0);
+    assert!((sums["scheduled_extra"] + sums["ready"] - sums["total"]).abs() < 1e-8);
+    Ok(())
+}
+
 async fn assert_peer_refusals(
     daemon: &DaemonWithMaildir,
     expected: &[([&str; 3], f64)],
@@ -174,6 +191,7 @@ async fn auth_refusal_logs_peer_text_not_client_credentials() -> anyhow::Result<
         .await?;
     let message = MailGenParams::default();
     submit_for_transient_failures(&daemon, &[message], Duration::from_secs(10)).await?;
+    assert_immediate_queue_pickup(&daemon).await?;
     // The classifier checks the numeric enhanced code even though AUTH text is withheld.
     assert_peer_refusals(&daemon, &[(["sink", "535", "auth_failed"], 1.0)]).await?;
     daemon.stop_both().await?;
@@ -198,6 +216,63 @@ async fn auth_refusal_logs_peer_text_not_client_credentials() -> anyhow::Result<
     assert!(!json.contains("client-only-"));
     assert!(!json.contains("AGNsaWVudC1vbmx5LXVzZXIAY2xpZW50LW9ubHktcGFzc3dvcmQ="));
     Ok(())
+}
+
+#[tokio::test]
+async fn queue_wait_recovered_pickup() -> anyhow::Result<()> {
+    // AUTH fails before MAIL FROM, leaving the message in the spool.
+    let mut daemon = DaemonWithMaildirOptions::new()
+        .env("KUMOD_SMTP_AUTH_USERNAME", "client-only-user")
+        .env("KUMOD_SMTP_AUTH_PASSWORD", "client-only-password")
+        .start()
+        .await?;
+    submit_for_transient_failures(
+        &daemon,
+        &[MailGenParams::default()],
+        Duration::from_secs(10),
+    )
+    .await?;
+    let waits = |m: &Metric| m.name().starts_with("smtp_client_queue_wait_").then_some(());
+    assert!(daemon
+        .source
+        .api_client()
+        .get_metrics(waits)
+        .await?
+        .is_empty());
+
+    let stopped = daemon.source.stop_temporarily().await?;
+    daemon.source = stopped
+        .start(KumoArgs {
+            policy_file: "source.lua".to_string(),
+            env: vec![
+                ("KUMOD_TEST_SMTP_TELEMETRY".into(), "1".into()),
+                (
+                    "KUMOD_SMTP_SINK_PORT".into(),
+                    daemon.sink.listener("smtp").port().to_string(),
+                ),
+            ],
+        })
+        .await?;
+    assert!(
+        daemon
+            .wait_for_maildir_count(1, Duration::from_secs(30))
+            .await
+    );
+    assert_eq!(
+        metric_samples(
+            &daemon,
+            "smtp_client_queue_wait_incomplete_total",
+            Metric::value
+        )
+        .await?,
+        [1.0]
+    );
+    assert!(
+        metric_samples(&daemon, "smtp_client_queue_wait_duration_seconds", |_| ())
+            .await?
+            .is_empty()
+    );
+    daemon.stop_both().await
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ use crate::queue::queue::QueueHandle;
 use crate::queue::resolver::{
     wrap_cached, Acquire, AdmitToken, ResolverMap, NEGATIVE_CACHE, SCHEDULED_QUEUE_COUNT,
 };
-use crate::queue::{opt_timeout_at, IncrementAttempts, Queue};
+use crate::queue::{opt_timeout_at, DeliveryProto, IncrementAttempts, Queue};
 use crate::smtp_server::RejectError;
 use crate::spool::SpoolManager;
 use ::config::{declare_event, load_config};
@@ -72,13 +72,7 @@ impl QueueManager {
     /// Insert message into a queue named `name`.
     #[instrument(skip(msg))]
     pub async fn insert(name: &str, msg: Message, context: InsertContext) -> anyhow::Result<()> {
-        tracing::trace!("QueueManager::insert {context:?}");
-        let timer = RESOLVE_LATENCY.start_timer();
-        let entry = Self::resolve(name).await?;
-        timer.stop_and_record();
-
-        let _timer = INSERT_LATENCY.start_timer();
-        entry.insert(msg, context, None).await
+        Self::insert_within_deadline(name, msg, context, None).await
     }
 
     #[instrument(skip(msg))]
@@ -90,10 +84,23 @@ impl QueueManager {
     ) -> anyhow::Result<()> {
         tracing::trace!("QueueManager::insert {context:?}");
 
+        let start = if context.only(InsertReason::Received) {
+            crate::smtp_telemetry::queue_wait_start()
+        } else {
+            None
+        };
         let timer = RESOLVE_LATENCY.start_timer();
         let entry = opt_timeout_at(deadline, Self::resolve(name)).await?;
         timer.stop_and_record();
 
+        if let Some(start) = start {
+            if matches!(
+                entry.queue_config.borrow().protocol,
+                DeliveryProto::Smtp { .. }
+            ) {
+                msg.start_queue_wait(start);
+            }
+        }
         let _timer = INSERT_LATENCY.start_timer();
         entry.insert(msg, context, deadline).await
     }
